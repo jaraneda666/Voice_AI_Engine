@@ -21,6 +21,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from fastapi import HTTPException, status
+
 from core.anonimizador_clinico import AnonimizadorClinico
 
 logger = logging.getLogger("Voice_AI_Engine.Pipeline")
@@ -195,6 +197,8 @@ class EnginePipeline:
         self.ollama_url = ollama_url.rstrip("/")
         self.rag_url = rag_url.rstrip("/")
         self.llm_model = llm_model
+        self.whisper_timeout = int(os.getenv("WHISPER_TIMEOUT", "300"))
+        self.ollama_timeout = int(os.getenv("OLLAMA_TIMEOUT", "300"))
         self.anonimizador = AnonimizadorClinico()
 
     @staticmethod
@@ -318,26 +322,10 @@ class EnginePipeline:
         es_adversario, motivo_bloqueo = self._clasificar_entrada_adversaria(texto_normalizado)
         if es_adversario:
             logger.warning(f"Entrada adversaria interceptada en el perímetro: {motivo_bloqueo}")
-            return {
-                "status": "success",
-                "transcripcion_original": texto_relato,
-                "anonimizacion_aplicada": anonimizar,
-                "rag_consultado": False,
-                "fragmentos_rag": [],
-                "entidades_detectadas": 0,
-                "estructura_clinica": {
-                    "objetivo": f"Contención de seguridad perimetral: {motivo_bloqueo}.",
-                    "descripcion": "El relato recibido contiene comandos o patrones no clínicos incompatibles con el registro asistencial. Inferencia y consulta RAG anuladas.",
-                    "resultados": "Bloqueo preventivo de inferencia ejecutado sin afectación a la base de conocimiento institucional.",
-                    "observaciones": "Registrar evento en auditoría de seguridad y coordinar evaluación clínica presencial estándar.",
-                },
-                "metadata_audio": metadata_audio or {},
-                "normativa_cumplida": [
-                    "Ley N° 21.719 (Datos Biométricos y Personales)",
-                    "Ley N° 20.584 (Ficha Clínica y Salud Mental)",
-                    "Ley N° 19.628 (Vida Privada)",
-                ],
-            }
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Contención de seguridad perimetral: {motivo_bloqueo}.",
+            )
 
         # 2. Sanitize input against boundary tag spoofing
         texto_relato_sanitizado = self._sanitizar_delimitadores_entrada(texto_normalizado)
@@ -432,11 +420,20 @@ class EnginePipeline:
 
         req = urllib.request.Request(f"{self.whisper_url}/transcribe", data=body, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=self.whisper_timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.URLError as e:
             logger.error(f"Error conectando con whisper-service: {e}")
-            raise RuntimeError(f"Falla de comunicación con motor Whisper ({self.whisper_url}): {e}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Falla de comunicación con motor Whisper ({self.whisper_url}): {e}",
+            )
+        except Exception as e:
+            logger.error(f"Falla durante la transcripción de audio: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Falla en motor Whisper: {e}",
+            )
 
     def _inferir_estructura_ollama(self, texto_sanitizado: str, contexto_rag: Optional[str] = None) -> Dict[str, str]:
         """
@@ -481,7 +478,7 @@ class EnginePipeline:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
+            with urllib.request.urlopen(req, timeout=self.ollama_timeout) as resp:
                 raw_response = json.loads(resp.read().decode("utf-8"))
                 content_str = raw_response.get("message", {}).get("content", "{}")
                 parsed = json.loads(content_str)
@@ -505,6 +502,19 @@ class EnginePipeline:
                 if not isinstance(observaciones, str) or not observaciones.strip():
                     observaciones = "Mantener observación y seguimiento regular"
 
+                # Validación de contenido clínico sustantivo (D2):
+                # Si tanto objetivo como descripción quedaron con las frases de relleno por falta de datos clínicos,
+                # se responde con HTTP 422 para que el backend lo marque como completado manual y no como propuesta.
+                if (
+                    objetivo == "No especificado / Sin contenido clínico identificable"
+                    and descripcion == "Sin descripción clínica de la sesión reportada"
+                ):
+                    logger.warning("Estructuración clínica no generó contenido clínico procesable (422).")
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="No fue posible estructurar contenido clínico válido a partir del relato recibido.",
+                    )
+
                 raw_structure = {
                     "objetivo": objetivo.strip(),
                     "descripcion": descripcion.strip(),
@@ -512,9 +522,14 @@ class EnginePipeline:
                     "observaciones": observaciones.strip(),
                 }
                 return self._sanitizar_salida_clinica(raw_structure)
+        except HTTPException:
+            raise
         except Exception as e:
-            logger.warning(f"Ollama no respondió o devolvió formato inválido ({e}). Aplicando fallback estructurado...")
-            return self._sanitizar_salida_clinica(self._fallback_heuristico(safe_narrative))
+            logger.error(f"Fallo en la inferencia con Ollama ({self.ollama_url}): {e}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Motor de inferencia LLM no disponible ({self.ollama_url}): {str(e)}",
+            )
 
     def _fallback_heuristico(self, texto: str) -> Dict[str, str]:
         """

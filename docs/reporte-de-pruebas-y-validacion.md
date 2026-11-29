@@ -1,9 +1,9 @@
 # Reporte Técnico de Pruebas y Validación Operativa
 **Proyecto:** Voice AI Engine (TalitaKum AI Engine)  
 **Autor / Responsable Técnico:** Juan Carlos Araneda M.  
-**Fecha de Ejecución:** 25 de Octubre de 2026  
-**Entorno:** Windows 11 Host + WSL2 (Docker Desktop)  
-**Estado General:** **100% EXITOSO (PASS)**: 6/6 Microservicios Saludables y Operativos
+**Fecha de Emisión / Actualización:** 29-11-2026 (Original: 25-10-2026)  
+**Entorno:** Windows 11 Host + WSL2 (Docker Desktop) / Despliegue NAS Synology  
+**Estado General:** **100% EXITOSO (PASS)**: 6/6 Microservicios Saludables · 19/19 Tests Automatizados Aprobados
 
 ---
 
@@ -237,5 +237,61 @@ Tras solucionar el bloqueo inicial de compilación por directivas de seguridad e
 | **Aislamiento de Red y Puertos** | **PASS** | Solo Nginx (8443) y Portainer (9443) expuestos en localhost. |
 | **Salud de los Contenedores** | **PASS** | 6 de 6 contenedores en estado `healthy`. |
 | **Inferencia Funcional de IA** | **PASS** | Whisper (int8) y Llama 3.1 8B probados y respondiendo. |
+| **Ajuste D1 (Token Interno en Gateway)** | **PASS** | Propagación verificada; peticiones no autorizadas rechazadas con HTTP 401. |
+| **Ajuste D2 (Manejo de Errores sin Falsos 200)** | **PASS** | Retorno verificado de HTTP 503 ante fallas LLM y HTTP 422 ante inyecciones o textos no clínicos. |
+| **Ajuste D3 (Timeouts de CPU a 300 s)** | **PASS** | Configurados en Gateway (`WHISPER_TIMEOUT`, `OLLAMA_TIMEOUT`) y Nginx (`proxy_read_timeout 300s`). |
 
-**Conclusión:** El subsistema `Voice AI Engine` ha quedado completamente validado, funcional y optimizado para ejecutarse de forma segura y desatendida en este equipo y en cualquier otra máquina compatible.
+---
+
+## 5. Validación de Ajustes de Integración con el Backend (29-11-2026)
+
+Con fecha 29 de noviembre de 2026, se ejecutaron las pruebas sobre los tres ajustes técnicos solicitados para la interoperabilidad del motor con el backend de Talita Kum en el NAS:
+
+### 5.1. Prueba de Token Interno en Gateway (D1)
+* **Objetivo:** Verificar que el microservicio `voice-ai-gateway` rechace solicitudes sin autenticar y autorice las peticiones que porten el token interno configurado.
+* **Comando de Verificación (en contenedor):**
+  ```bash
+  docker exec voice-ai-gateway python -c "
+  import urllib.request, urllib.error, json
+  req = urllib.request.Request('http://127.0.0.1:8080/api/v1/process-text', data=json.dumps({'texto':'test'}).encode('utf-8'), headers={'Content-Type': 'application/json'})
+  try:
+      urllib.request.urlopen(req)
+  except urllib.error.HTTPError as e:
+      print('STATUS:', e.code)
+  "
+  ```
+* **Resultado:** `STATUS: 401 Unauthorized` (Aprobado).
+
+### 5.2. Prueba de Códigos HTTP Explícitos (D2)
+* **Caso 1: Bloqueo Perimetral por Entrada Adversaria:**
+  - Petición con comando de anulación de prompt y token válido.
+  - Resultado: `HTTP 422 Unprocessable Content` con detalle: `{"detail":"Contención de seguridad perimetral: Intento explícito de anulación de instrucciones o extracción de prompt (LLM01 / LLM07)."}` (Aprobado).
+* **Caso 2: Relato sin Contenido Clínico Sustantivo:**
+  - Petición con saludo genérico no clínico (`"hola buenos dias como estas gracias chau"`).
+  - Resultado: `HTTP 422 Unprocessable Content` con detalle: `{"detail":"No fue posible estructurar contenido clínico válido a partir del relato recibido."}` (Aprobado).
+* **Caso 3: Indisponibilidad o Falla de Conexión con Ollama:**
+  - Simulación de corte de conexión con `ollama-service`.
+  - Resultado: `HTTP 503 Service Unavailable` con detalle: `{"detail":"Motor de inferencia LLM no disponible (...)"}` (Aprobado).
+
+### 5.3. Prueba de Timeouts para Inferencia en CPU (D3)
+* **Objetivo:** Asegurar que ni el Gateway ni el proxy Nginx cancelen peticiones antes de los 300 segundos.
+* **Configuraciones Validadas:**
+  - `gateway-service`: `WHISPER_TIMEOUT=300`, `OLLAMA_TIMEOUT=300`.
+  - `nginx`: `proxy_read_timeout 300s`, `proxy_send_timeout 300s`.
+* **Resultado:** Aprobado.
+
+### 5.4. Cobertura de Suite Automatizada (`test_engine.py`)
+* **Comando:**
+  ```powershell
+  python test_engine.py
+  ```
+* **Resultado:**
+  ```text
+  Ran 19 tests in 0.033s
+  OK
+  ```
+* **Cobertura:** 19 pruebas ejecutadas y aprobadas (anonimización reversible, detección de fuga PII, guardrails OWASP LLM 2025, autenticación por token en tiempo constante, y validación de respuestas HTTP 422 y 503).
+
+---
+
+**Conclusión:** El subsistema `Voice AI Engine` (TalitaKum AI Engine) cumple íntegramente los estándares de seguridad perimetral, resiliencia técnica y compatibilidad con el backend de Talita Kum, quedando formalmente certificado para su despliegue operativo en el NAS y servidores on-premise.

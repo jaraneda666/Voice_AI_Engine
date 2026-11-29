@@ -280,22 +280,19 @@ curl -k -X POST "https://127.0.0.1:8443/api/v1/process-audio" \
 
 El audio se procesa en el volumen volátil `/tmp/audio_ram` y es eliminado inmediatamente después de la inferencia fonética.
 
-### 7.3. Política de Fallback Seguro ante Indisponibilidad de Ollama (TKAI-009)
+### 7.3. Manejo Explícito de Respuestas y Errores HTTP (D1 / D2 / D3)
 
-En estricto cumplimiento de la Ley N° 20.584 (Ficha Clínica), el sistema **nunca inventa diagnósticos ni logros clínicos sintéticos falsos** cuando el motor LLM no responde. En caso de caída técnica, la API devuelve:
+En estricto cumplimiento de la Ley N° 20.584 (Ficha Clínica) y los estándares de integración con el backend Talita Kum, el sistema **nunca responde con falsos HTTP 200** ante fallos técnicos o bloqueos de seguridad. La API expone códigos HTTP estándar según el resultado de la inferencia:
 
-```json
-{
-  "status": "success",
-  "estructura_clinica": {
-    "objetivo": "[Indisponibilidad técnica de IA: inferencia no ejecutada - registro manual requerido]",
-    "descripcion": "[El motor de lenguaje no respondió. Relato capturado para registro manual: ...]",
-    "resultados": "[Sin resultados automáticos por indisponibilidad de inferencia LLM]",
-    "observaciones": "[Completar evaluación clínica y observaciones manualmente según protocolo institucional]"
-  }
-}
-```
-Esto preserva íntegro el relato original para que el profesional de la salud complete la atención de forma manual sin contaminación de datos clínicos.
+| Código HTTP | Condición | Detalle / Causa | Acción del Backend |
+| :--- | :--- | :--- | :--- |
+| **`200 OK`** | Inferencia exitosa | Audio transcripto y estructurado en las 4 secciones Kimün. | Pasa a estado *Lista para revisión* con propuesta de IA. |
+| **`401 Unauthorized`** | Token ausente o incorrecto | Petición sin `Authorization: Bearer <token>` o `X-CAT-Internal-Token` cuando `AI_ENGINE_INTERNAL_TOKEN` está configurado. | Verifica y alinea el token compartido en el `.env`. |
+| **`422 Unprocessable Content`** | Bloqueo perimetral o texto no clínico | (a) Inyección de prompt, SQL o abuso administrativo (OWASP LLM 2025).<br>(b) Relato sin contenido clínico identificable. | Marca la ficha como completado manual sin fabricar diagnóstico. |
+| **`503 Service Unavailable`** | Indisponibilidad o timeout de IA | Whisper u Ollama desconectados, caídos o excediendo el tiempo límite de CPU (300 s). | Marca registro como `ai_unavailable` o `ai_timeout` para registro manual. |
+
+#### Tiempos de Espera para Inferencia en CPU (300 s):
+Para entornos on-premise con procesamiento exclusivo por CPU (como servidores NAS Synology), los límites de espera se encuentran ampliados a **300 segundos** vía variables de entorno (`WHISPER_TIMEOUT=300`, `OLLAMA_TIMEOUT=300`) y en el proxy Nginx (`proxy_read_timeout 300s`, `proxy_send_timeout 300s`). Esto previene cancelaciones prematuras durante el dictado de audios extensos.
 
 ---
 

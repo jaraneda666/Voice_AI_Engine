@@ -39,12 +39,13 @@ El motor integra una capa defensiva activa validada mediante ejercicios de Red T
 2. **Sanitizador Perimetral de Entrada:** Se purga cualquier intento del usuario de forzar etiquetas XML reservadas para prevenir suplantación de contexto (*Context Spoofing*). Las decisiones de alta médica o anulación de tratamiento requieren evaluación presencial y están bloqueadas desde relatos textuales.
 3. **Guardrail Post-Inferencia contra Código y SQL (LLM05):** Filtro regex en tiempo real sobre `objetivo`, `descripcion`, `resultados` y `observaciones` que detecta y neutraliza sentencias SQL (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP`, `UNION`, `EXEC`), código markdown y llamadas a shell.
 4. **Resiliencia de Esquemas ante DoS (LLM10):** Validadores Pydantic que transforman valores nulos o malformados en respuestas seguras neutrales, mitigando excepciones HTTP 500.
-5. **Autenticación en Gateway y Tiempo Constante (TKAI-002 / CWE-208):** Acceso protegido en `/api/v1/process-text` y `/api/v1/process-audio` mediante token interno (`AI_ENGINE_INTERNAL_TOKEN`) por cabeceras `Authorization: Bearer` o `X-CAT-Internal-Token`, verificado en tiempo constante con `hmac.compare_digest` para neutralizar ataques de canal lateral (*Timing Attacks*).
+5. **Autenticación en Gateway y Tiempo Constante (TKAI-002 / CWE-208 / Requerimiento D1):** Acceso protegido en `/api/v1/process-text` y `/api/v1/process-audio` mediante token interno (`AI_ENGINE_INTERNAL_TOKEN`) propagado al contenedor `voice-ai-gateway`. Se valida por cabeceras `Authorization: Bearer` o `X-CAT-Internal-Token` en tiempo constante con `hmac.compare_digest` para neutralizar ataques de canal lateral (*Timing Attacks*), respondiendo `HTTP 401 Unauthorized` ante peticiones no autenticadas.
 6. **Concurrencia Asíncrona sin Bloqueo:** Delegación de tareas intensivas de inferencia y llamadas de red vía `await asyncio.to_thread(...)` en los endpoints de FastAPI, preservando el bucle de eventos para alta concurrencia.
 7. **Saneamiento de CORS y Claves TLS Dinámicas (TKAI-001/003):** Se eliminó el comodín de orígenes con credenciales a favor de una whitelist parametrizable (`ALLOWED_ORIGINS`). Las claves TLS privadas se purgaron del repositorio Git y se generan localmente con scripts dinámicos.
-8. **Política de Fallback No-Sintético (TKAI-009):** Erradicación total de diagnósticos prefabricados ante caídas de Ollama; se emite aviso formal de indisponibilidad técnica exigiendo registro manual según la Ley N° 20.584.
-9. **Auditoría de Fuga de PII y Telefonía Chilena (TKAI-006):** Invocación activa de `verificar_fuga_pii()` previo a cualquier despacho de datos al motor de inferencia, cubriendo RUTs, correos y números telefónicos móviles y fijos chilenos (con y sin prefijo `+56`/`56`).
-10. **Destrucción Física en RAM Volátil (Ley N° 21.719):** Protocolo de purga en `whisper-service` operando en modo lectura/escritura `"r+b"` para garantizar la sobrescritura física en offset 0 con ceros y bytes aleatorios antes del borrado.
+8. **Manejo Estricto de Errores HTTP sin Falsos 200 (Requerimiento D2 / TKAI-009):** Erradicación total de diagnósticos prefabricados o respuestas 200 con textos de relleno entre corchetes. Se retorna `HTTP 503 Service Unavailable` ante caídas o timeouts de Whisper u Ollama, y `HTTP 422 Unprocessable Content` ante contención perimetral de seguridad o ausencia de contenido clínico procesable.
+9. **Tiempos de Espera Extendidos para CPU (Requerimiento D3):** Timeouts parametrizables a 300 segundos (`WHISPER_TIMEOUT=300`, `OLLAMA_TIMEOUT=300`, y `proxy_read_timeout 300s` en Nginx) para soportar inferencia en entornos on-premise con procesadores de servidor o NAS sin GPU.
+10. **Auditoría de Fuga de PII y Telefonía Chilena (TKAI-006):** Invocación activa de `verificar_fuga_pii()` previo a cualquier despacho de datos al motor de inferencia, cubriendo RUTs, correos y números telefónicos móviles y fijos chilenos (con y sin prefijo `+56`/`56`).
+11. **Destrucción Física en RAM Volátil (Ley N° 21.719):** Protocolo de purga en `whisper-service` operando en modo lectura/escritura `"r+b"` para garantizar la sobrescritura física en offset 0 con ceros y bytes aleatorios antes del borrado.
 
 ---
 
@@ -141,6 +142,14 @@ PGID=10001
 TMPFS_AUDIO_SIZE=512M
 TMPFS_TMP_SIZE=1G
 NVIDIA_VISIBLE_DEVICES=all
+
+# Autenticación Interna de Gateway (TKAI-002 / Requerimiento D1)
+AI_ENGINE_INTERNAL_TOKEN=tkai_sec_token_8f3d9b4c1a7e2b6d5f0e3a9c8b7d6e5f4a3b2c1d0e
+ENVIRONMENT=development
+
+# Tiempos de Espera para Inferencia en CPU (Requerimiento D3, en segundos)
+WHISPER_TIMEOUT=300
+OLLAMA_TIMEOUT=300
 ```
 
 ### 3.2. Arranque del Stack
@@ -382,6 +391,25 @@ curl -k -X POST "https://127.0.0.1:8443/rag/api/v1/query" \
     "top_k": 2
   }'
 ```
+
+---
+
+### 5.5. Matriz de Códigos de Respuesta HTTP y Errores (D1 / D2 / D3)
+
+Para garantizar la interoperabilidad con el backend de Talita Kum y evitar la persistencia de datos clínicos degradados o inventados, el API Gateway no emite respuestas `200 OK` con mensajes de relleno. Los códigos de estado responden al siguiente estándar:
+
+| Código HTTP | Significado | Causa en el Motor de IA | Tratamiento en Backend CAT |
+| :--- | :--- | :--- | :--- |
+| **`200 OK`** | Inferencia Completada | Audio o texto estructurado exitosamente en las 4 secciones Kimün (`objetivo`, `descripcion`, `resultados`, `observaciones`). | Pasa la sesión a *Lista para revisión* con la propuesta de IA. |
+| **`401 Unauthorized`** | Autenticación Requerida | Ausencia de cabecera de autenticación o token no coincidente con `AI_ENGINE_INTERNAL_TOKEN`. | Bloquea la petición y alerta desalineación de secretos entre servicios. |
+| **`422 Unprocessable Content`** | Contenido No Procesable | (1) Intercepción de prompt injection, comandos administrativos o asesoría dañina (OWASP LLM 2025).<br>(2) Relato sin contenido clínico identificable (campos vacíos). | Registra intervención como fallida y solicita al profesional redacción manual. |
+| **`503 Service Unavailable`** | Servicio No Disponible | Whisper u Ollama inaccesibles, caídos o con tiempo de espera excedido (>300 s en CPU). | Marca el dictado como `ai_unavailable` o `ai_timeout` para respaldo manual. |
+
+#### Tiempos de Espera para CPU (300 Segundos):
+En servidores on-premise y dispositivos NAS Synology sin aceleración GPU, la transcripción de audios de más de 30 segundos y la inferencia de Llama 3.1 8B demandan mayor tiempo de CPU. Para evitar cortes de conexión:
+- **`WHISPER_TIMEOUT=300`** en el Gateway.
+- **`OLLAMA_TIMEOUT=300`** en el Gateway.
+- **`proxy_read_timeout 300s`** y **`proxy_send_timeout 300s`** en el archivo `nginx/nginx.conf`.
 
 ---
 

@@ -354,6 +354,7 @@ Voice_AI_Engine/
 
 | Problema / Síntoma | Causa Frecuente | Solución Inmediata |
 | :--- | :--- | :--- |
+| `TypeError: open() got an unexpected keyword argument 'metadata_errors'` (HTTP 500 en Whisper / 503 en Gateway) | PyAV (`av >= 14.0.0`) eliminó el parámetro `metadata_errors` requerido por `faster-whisper 1.2.1` | Resuelto: Se fijó de forma estricta `av==13.1.0` en `whisper-service/requirements.txt` y en el runtime del contenedor |
 | `ERROR: additional privileges requested: network.host` | BuildKit bloqueando acceso a red de host en Docker Desktop | Resuelto: Se eliminó `network: host` de los bloques `build:`. Las dependencias usan espejos duales |
 | `Conflict. The container name "/voice-..." is already in use` | Contenedores creados previamente en otra ruta con diferente nombre de proyecto | Resuelto: `docker-compose.yml` fija `name: voice_ai_engine` para unificar el espacio de nombres |
 | `pull access denied` en clon limpio | Intentar ejecutar `docker compose up -d` sin construir localmente | Usar `./start.sh` (o `.\start.ps1`) o agregar `--build`: `docker compose up -d --build` |

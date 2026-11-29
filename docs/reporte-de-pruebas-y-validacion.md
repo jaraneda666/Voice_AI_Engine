@@ -292,6 +292,14 @@ Con fecha 29 de noviembre de 2026, se ejecutaron las pruebas sobre los tres ajus
   ```
 * **Cobertura:** 19 pruebas ejecutadas y aprobadas (anonimización reversible, detección de fuga PII, guardrails OWASP LLM 2025, autenticación por token en tiempo constante, y validación de respuestas HTTP 422 y 503).
 
+### 5.5. Remediación de Incompatibilidad PyAV en Whisper (D4 - 29-11-2026)
+* **Objetivo:** Resolver falla catastrófica de audio donde Whisper retornaba `HTTP 500` y Gateway propagaba `HTTP 503` al backend.
+* **Causa Raíz:** `faster-whisper 1.2.1` invoca `av.open(input_file, metadata_errors="ignore")`. En PyAV $\ge$ 14.0.0, dicho parámetro fue eliminado, arrojando `TypeError: open() got an unexpected keyword argument 'metadata_errors'`.
+* **Acción Correctiva:** Se fijó `av==13.1.0` de forma estricta en `whisper-service/requirements.txt` y en runtime.
+* **Verificación:**
+  - `POST http://talitakum-whisper:8000/transcribe`: `HTTP 200 OK`.
+  - `POST http://talitakum-ai-gateway:8080/api/v1/process-audio`: `HTTP 422 Unprocessable Content` validado ante audio sintético sin voz (confirmando que ya no se producen códigos 500 ni 503).
+
 ---
 
 **Conclusión:** El subsistema `Voice AI Engine` (TalitaKum AI Engine) cumple íntegramente los estándares de seguridad perimetral, resiliencia técnica y compatibilidad con el backend de Talita Kum, quedando formalmente certificado para su despliegue operativo en el NAS y servidores on-premise.

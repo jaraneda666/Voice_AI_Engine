@@ -1,40 +1,42 @@
+# syntax=docker/dockerfile:1.4
 # ==============================================================================
 # AI API Gateway Microservice - Multi-stage Dockerfile
 # Hardened according to CIS Docker Benchmark v1.6.0
 # Target: Python 3.12 + FastAPI Internal Orchestrator
-# Portability: Dual index fallback for environments with DNS/CDN sinkholes
 # ==============================================================================
+
+# Refresh digest with: docker buildx imagetools inspect python:3.12-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # ------------------------------------------------------------------------------
 # Stage 1: Build Dependencies
 # ------------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm AS builder
+FROM ${PYTHON_IMAGE} AS builder
 
 WORKDIR /build
 
 RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --retries 5 --timeout 20 \
+RUN pip install --no-cache-dir --retries 5 --timeout 60 \
     --index-url https://pypi.org/simple \
-    --extra-index-url https://mirrors.aliyun.com/pypi/simple/ \
     -r requirements.txt
 
 # ------------------------------------------------------------------------------
 # Stage 2: Runtime Image (Hardened & Rootless)
 # ------------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm AS runner
+FROM ${PYTHON_IMAGE} AS runner
 
-# Remove dangerous/unnecessary setuid/setgid binaries to prevent privilege escalation
-RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
-
-# CIS Benchmark: Dedicated non-root user and group (10001:10001)
-RUN groupadd -g 10001 appgroup && \
-    useradd -u 10001 -g appgroup -s /sbin/nologin -d /app appuser
-
-# Create required application directory and assign ownership
-RUN mkdir -p /app && \
+# CIS Benchmark: Strip SUID/SGID binaries, create non-root user (10001:10001), and prepare directories
+RUN (find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true) && \
+    groupadd -g 10001 appgroup && \
+    useradd -u 10001 -g appgroup -s /sbin/nologin -d /app appuser && \
+    mkdir -p /app && \
     chown -R 10001:10001 /app && \
     chmod 1777 /tmp
 
@@ -50,6 +52,8 @@ COPY --chown=10001:10001 core/ /app/core/
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
     PYTHONPATH="/app" \
     WHISPER_URL="http://whisper-service:8000" \
     OLLAMA_URL="http://ollama-service:11434" \

@@ -1,0 +1,32 @@
+# Version control & local secrets
+.git
+.gitignore
+.env
+.env.*
+
+# Python bytecode & virtual environments
+__pycache__/
+**/__pycache__/
+*.py[cod]
+**/*.py[cod]
+.venv/
+venv/
+
+# Runtime volume data (mounted at /app/data, never baked into image)
+data/
+
+# Tests, logs & documentation
+tests/
+.pytest_cache/
+**/.pytest_cache/
+*.log
+**/*.log
+*.md
+
+# Docker files & OS artifacts
+Dockerfile*
+docker-compose*.yml
+.DS_Store
+**/.DS_Store
+Thumbs.db
+**/Thumbs.db

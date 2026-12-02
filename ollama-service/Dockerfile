@@ -1,24 +1,24 @@
+# syntax=docker/dockerfile:1.4
 # ==============================================================================
 # Ollama LLM Service - Hardened Dockerfile
 # Hardened according to CIS Docker Benchmark
 # Target: Non-root execution (10001:10001) with read-only rootfs compatibility
 # ==============================================================================
 
-FROM ollama/ollama:latest
+# Refresh digest with: docker buildx imagetools inspect ollama/ollama:latest
+ARG OLLAMA_IMAGE=ollama/ollama:latest@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
 
-# CIS Benchmark: Create dedicated non-root user and directories
+FROM ${OLLAMA_IMAGE}
+
+# CIS Benchmark: Create dedicated non-root user (10001:10001), prepare directories, and strip SUID/SGID binaries
 RUN useradd -u 10001 -U -d /home/ollama -s /bin/bash ollama && \
     mkdir -p /home/ollama/.ollama /prompts && \
-    chown -R 10001:10001 /home/ollama /prompts
+    chown -R 10001:10001 /home/ollama /prompts && \
+    (find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true)
 
-# Copy entrypoint and clinical prompts
-COPY --chown=10001:10001 entrypoint.sh /entrypoint.sh
+# Copy entrypoint (executable) and clinical prompts
+COPY --chown=10001:10001 --chmod=0755 entrypoint.sh /entrypoint.sh
 COPY --chown=10001:10001 prompts/ /prompts/
-
-RUN chmod 0755 /entrypoint.sh
-
-# Remove unnecessary setuid/setgid binaries
-RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
 
 # Environment configuration for non-root home & models
 ENV HOME=/home/ollama \

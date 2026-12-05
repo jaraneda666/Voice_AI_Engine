@@ -19,6 +19,7 @@ nginx/certs/*.csr
 
 # Caches y bytecode de Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *$py.class
 *.so

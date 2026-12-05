@@ -65,8 +65,8 @@ El sistema opera mediante seis microservicios aislados en la red privada interna
 
 | Contenedor | Imagen | Puerto Interno | Puerto Host | Protocolo y Seguridad |
 | :--- | :--- | :--- | :--- | :--- |
-| **`voice-nginx-proxy`** | `nginx:1.27-alpine` | `8443` | `127.0.0.1:8443` | HTTPS / TLS 1.3 / Whitelist de IPs |
-| **`voice-portainer`** | `portainer/portainer-ce:2.21.5` | `9443` | `127.0.0.1:9443` | HTTPS Seguro (Certificado SSL) |
+| **`voice-nginx-proxy`** | `nginxinc/nginx-unprivileged:1.27-alpine` | `8443` | `127.0.0.1:8443` | HTTPS / TLS 1.3 / CSP / Rootless (`101:101`) |
+| **`voice-portainer`** | `portainer/portainer-ce:2.21.5-alpine` | `9443` | `127.0.0.1:9443` | Perfil opcional `--profile admin` en `voice-admin-net` |
 | **`voice-rag-service`** | `voice-rag-service:1.0.0` | `8090` | *Sin exposición* | Aislado en red privada `voice-ai-net` |
 | **`voice-ai-gateway`** | `voice-ai-gateway:1.0.0` | `8080` | *Sin exposición* | Aislado en red privada `voice-ai-net` |
 | **`voice-whisper-service`** | `voice-whisper-service:1.0.0` | `8000` | *Sin exposición* | Aislado en red privada `voice-ai-net` |
@@ -190,13 +190,13 @@ Los seis contenedores deben figurar con estado `Up` y `(healthy)`.
 
 ## 6. Uso del Módulo RAG e Ingesta Documental
 
-Ingrese a la consola web segura desde su navegador:
+Ingrese a la consola web segura desde su navegador (requiere token Bearer `AI_ENGINE_INTERNAL_TOKEN` para autenticar consultas, cargas y descargas):
 
 ```text
 https://127.0.0.1:8443/rag/
 ```
 
-1. **Subir Documento:** Seleccione o arrastre un archivo en formato **PDF**, **DOCX** o **TXT** (manuales de adicciones, protocolos de crisis, pautas clínicas).
+1. **Subir Documento:** Seleccione o arrastre un archivo en formato **PDF**, **DOCX** o **TXT** (máximo 25 MB, lectura acotada por bloques y validación `defusedxml` contra *ZIP bombs* / XXE).
 2. **Transformación:** El microservicio extrae la estructura textual y la convierte a Markdown (`.md`).
 3. **Destrucción Criptográfica del Original:** El archivo subido se sobrescribe con bytes cero y aleatorios mediante `fsync` y se purga con `unlink`. El original desaparece físicamente sin remanencia en disco.
 4. **Indexación y Consulta:** El documento se particiona en fragmentos vectorizados mediante similitud de coseno, quedando listo para inyectarse en los prompts de Ollama.
@@ -208,8 +208,8 @@ https://127.0.0.1:8443/rag/
 Todas las llamadas deben emitirse por HTTPS hacia el puerto **8443**.
 
 > [!IMPORTANT]
-> **Autenticación en Gateway (Mitigación TKAI-002):**  
-> Toda petición a los endpoints analíticos (`/api/v1/process-text` y `/api/v1/process-audio`) requiere autenticación mediante token interno si `ENVIRONMENT=production` o si `AI_ENGINE_INTERNAL_TOKEN` está configurado. Se acepta vía cabecera `Authorization: Bearer <token>` o `X-CAT-Internal-Token: <token>`.
+> **Autenticación Fail-Closed en Gateway y RAG:**  
+> Toda petición a los endpoints analíticos (`/api/v1/process-text`, `/api/v1/process-audio`) y al servicio RAG (`/rag/api/v1/*`) requiere `AI_ENGINE_INTERNAL_TOKEN` configurado y validado mediante `Authorization: Bearer <token>` (o `X-CAT-Internal-Token: <token>` en el Gateway). Si el token no está definido, los servicios responden `HTTP 503` por defecto salvo que se habiliten explícitamente `ALLOW_INSECURE_DEV_AUTH=true` y `ENVIRONMENT=local`.
 
 ### 7.1. Estructuración de Texto Clínico con RAG
 
@@ -288,8 +288,9 @@ En estricto cumplimiento de la Ley N° 20.584 (Ficha Clínica) y los estándares
 | :--- | :--- | :--- | :--- |
 | **`200 OK`** | Inferencia exitosa | Audio transcripto y estructurado en las 4 secciones Kimün. | Pasa a estado *Lista para revisión* con propuesta de IA. |
 | **`401 Unauthorized`** | Token ausente o incorrecto | Petición sin `Authorization: Bearer <token>` o `X-CAT-Internal-Token` cuando `AI_ENGINE_INTERNAL_TOKEN` está configurado. | Verifica y alinea el token compartido en el `.env`. |
-| **`422 Unprocessable Content`** | Bloqueo perimetral o texto no clínico | (a) Inyección de prompt, SQL o abuso administrativo (OWASP LLM 2025).<br>(b) Relato sin contenido clínico identificable. | Marca la ficha como completado manual sin fabricar diagnóstico. |
-| **`503 Service Unavailable`** | Indisponibilidad o timeout de IA | Whisper u Ollama desconectados, caídos o excediendo el tiempo límite de CPU (300 s). | Marca registro como `ai_unavailable` o `ai_timeout` para registro manual. |
+| **`413 Content Too Large`** | Archivo excede límite | Audio superior a 50 MB en Gateway/Whisper o documento superior a 25 MB en RAG (lectura por bloques de 1 MB). | Rechazar la carga antes de procesarla. |
+| **`422 Unprocessable Content`** | Bloqueo perimetral o PII | (a) Inyección de prompt, SQL o abuso administrativo (OWASP LLM 2025).<br>(b) Fuga residual de PII con `STRICT_PII_BLOCK=true` o relato sin contenido clínico. | Marca la ficha como completado manual sin fabricar diagnóstico. |
+| **`503 Service Unavailable`** | Indisponibilidad o configuración | Whisper/Ollama caídos, timeout (300 s) o `AI_ENGINE_INTERNAL_TOKEN` ausente. Incluye `trace_id` en respuesta sanitizada. | Marca registro como `ai_unavailable` o `ai_timeout` para registro manual. |
 
 #### Tiempos de Espera para Inferencia en CPU (300 s):
 Para entornos on-premise con procesamiento exclusivo por CPU (como servidores NAS Synology), los límites de espera se encuentran ampliados a **300 segundos** vía variables de entorno (`WHISPER_TIMEOUT=300`, `OLLAMA_TIMEOUT=300`) y en el proxy Nginx (`proxy_read_timeout 300s`, `proxy_send_timeout 300s`). Esto previene cancelaciones prematuras durante el dictado de audios extensos.
@@ -300,8 +301,8 @@ Para entornos on-premise con procesamiento exclusivo por CPU (como servidores NA
 
 ```text
 Voice_AI_Engine/
-├── core/                       # Núcleo analítico: pipeline, anonimizador y API REST
-├── gateway-service/            # Dockerfile y contexto del orquestador interno (8080)
+├── core/                       # Núcleo analítico único compartido: pipeline, anonimizador y API REST
+├── gateway-service/            # Dockerfile (build context raíz .) del orquestador interno (8080)
 ├── whisper-service/            # Motor Faster-Whisper con destrucción de audio en RAM
 ├── ollama-service/             # Motor Ollama no-root con modelo Llama 3.1 8B
 ├── rag-service/                # Ingesta documental, shredding, Markdown y búsqueda vectorial
@@ -324,6 +325,7 @@ Voice_AI_Engine/
 │   └── build_integrated_pdf.py # Compilador automatizado de PDF con Playwright Chromium
 ├── test_engine.py              # Suite de pruebas unitarias y de integración
 ├── test_rag.py                 # Script de prueba integral del motor RAG
+├── test_security_mitigations.py # Suite de regresión de seguridad (AUD-001 a AUD-009)
 ├── docker-compose.yml          # Orquestación de contenedores (Perfil GPU)
 ├── docker-compose.cpu.yml      # Override de portabilidad para entornos 100% CPU
 ├── render.yaml                 # Blueprint IaC para Render.com (Estándar CPU)
@@ -340,12 +342,11 @@ Voice_AI_Engine/
 
 ## 9. Monitoreo y Administración
 
-- **Consola Portainer CE:** Ingrese a `https://127.0.0.1:9443` para supervisar el uso de CPU, memoria RAM y registros de depuración de cada microservicio.
-- **Reporte Certificado de Pruebas Operativas:** Consulte [docs/reporte-de-pruebas-y-validacion.md](docs/reporte-de-pruebas-y-validacion.md) para ver la validación funcional de los 6 microservicios.
-- **Auditoría Red Team y Saneamiento:** Consulte [docs/reporte-pericial-pentesting-y-saneacion.md](docs/reporte-pericial-pentesting-y-saneacion.md) para ver la matriz pericial CVSS v4.0, PoCs y evidencias fotográficas de re-test.
-- **Verificación de Salud de APIs:**
+- **Consola Portainer CE (Perfil Opcional):** Inicie el panel con `docker compose --profile admin up -d portainer` e ingrese a `https://127.0.0.1:9443` (aislado en `voice-admin-net`).
+- **Reporte Certificado de Pruebas Operativas:** Consulte [docs/reporte-de-pruebas-y-validacion.md](docs/reporte-de-pruebas-y-validacion.md) para ver la validación funcional de los microservicios.
+- **Verificación de Seguridad y Regresión:**
   ```bash
-  python test_engine.py
+  python -m pytest test_security_mitigations.py test_engine.py -v
   ```
 
 ---

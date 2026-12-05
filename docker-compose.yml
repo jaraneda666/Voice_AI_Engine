@@ -16,6 +16,10 @@ networks:
     name: voice-ai-net
     driver: bridge
     attachable: false
+    ipam:
+      config:
+        - subnet: 172.28.90.0/24
+          gateway: 172.28.90.1
     labels:
       com.voiceai.security: "isolated-ai-tier"
   admin-net:

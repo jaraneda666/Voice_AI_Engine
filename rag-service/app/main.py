@@ -84,14 +84,19 @@ class DocumentSecurityError(ValueError):
 def sanitize_ingested_text(text: str) -> str:
     """
     Applies Unicode NFKC normalization, strips invisible/control characters,
-    and removes forged XML prompt delimiters at ingestion time (AUD-003).
+    and removes forged XML prompt delimiters to fixed point at ingestion time (AUD-003).
     """
     if not text:
         return ""
     normalized = unicodedata.normalize("NFKC", text)
     cleaned = INVISIBLE_AND_CONTROL_PATTERN.sub("", normalized)
-    cleaned = DELIMITER_TAGS_PATTERN.sub("", cleaned)
-    cleaned = re.sub(r"<<<NARRATIVA_CLINICA_(?:INICIO|FIN)>>>", "", cleaned, flags=re.IGNORECASE)
+    legacy_pat = re.compile(r"<<<NARRATIVA_CLINICA_(?:INICIO|FIN)>>>", re.IGNORECASE)
+    while True:
+        updated = DELIMITER_TAGS_PATTERN.sub("", cleaned)
+        updated = legacy_pat.sub("", updated)
+        if updated == cleaned:
+            break
+        cleaned = updated
     return cleaned.strip()
 
 
@@ -142,11 +147,15 @@ def verify_internal_token(
     credentials: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
 ) -> str:
     """
-    Enforces constant-time Bearer token validation against AI_ENGINE_INTERNAL_TOKEN.
+    Enforces constant-time Bearer token validation against AI_ENGINE_INTERNAL_TOKEN
+    (falling back to AUTH_TOKEN_SECRET for parity with the gateway and pipeline).
     Fail-closed by default: missing token configuration returns HTTP 503 unless
     BOTH ALLOW_INSECURE_DEV_AUTH=true AND ENVIRONMENT=local are set explicitly.
     """
-    expected_token = os.getenv("AI_ENGINE_INTERNAL_TOKEN", "").strip()
+    expected_token = (
+        os.getenv("AI_ENGINE_INTERNAL_TOKEN", "").strip()
+        or os.getenv("AUTH_TOKEN_SECRET", "").strip()
+    )
     environment = os.getenv("ENVIRONMENT", "production").lower().strip()
     allow_insecure_dev = os.getenv("ALLOW_INSECURE_DEV_AUTH", "false").lower().strip() == "true"
 
@@ -231,7 +240,8 @@ def secure_shred_file(file_path: Path) -> None:
 # ------------------------------------------------------------------------------
 def _validate_docx_archive(file_path: Path) -> None:
     """
-    Validates a DOCX ZIP archive against ZIP bombs and XML External Entity (XXE) payloads
+    Validates a DOCX ZIP archive against ZIP bombs (via bounded streaming reads,
+    never trusting ZIP header file_size alone) and XML External Entity (XXE) payloads
     using defusedxml before any extraction or parsing occurs.
     """
     try:
@@ -244,18 +254,33 @@ def _validate_docx_archive(file_path: Path) -> None:
             for info in entries:
                 if info.file_size > MAX_ZIP_UNCOMPRESSED_BYTES:
                     raise DocumentSecurityError("Una entrada del archivo DOCX excede el tamaño máximo permitido.")
-                total_uncompressed += info.file_size
+
+                remaining = MAX_ZIP_UNCOMPRESSED_BYTES - total_uncompressed
+                if remaining < 0:
+                    raise DocumentSecurityError("El tamaño descomprimido total del DOCX excede el límite seguro.")
+
+                is_xml_part = info.filename.lower().endswith(".xml") or info.filename.lower().endswith(".rels")
+                xml_chunks: List[bytes] = []
+                entry_actual_size = 0
+
+                with zf.open(info, "r") as entry_stream:
+                    data = entry_stream.read(remaining + 1)
+                    entry_actual_size = len(data)
+                    if entry_actual_size > remaining:
+                        raise DocumentSecurityError("El tamaño descomprimido real del DOCX excede el límite seguro.")
+                    if is_xml_part:
+                        xml_chunks.append(data)
+
+                total_uncompressed += entry_actual_size
                 if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
                     raise DocumentSecurityError("El tamaño descomprimido total del DOCX excede el límite seguro.")
-                if info.compress_size == 0 and info.file_size > 0:
+                if info.compress_size == 0 and entry_actual_size > 0:
                     raise DocumentSecurityError("Relación de compresión anómala detectada en archivo DOCX.")
-                if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_ZIP_COMPRESSION_RATIO:
+                if info.compress_size > 0 and (entry_actual_size / info.compress_size) > MAX_ZIP_COMPRESSION_RATIO:
                     raise DocumentSecurityError("Posible ZIP bomb detectado por relación de compresión excesiva.")
 
-            # Validate XML parts against XXE / DTD entity expansion via defusedxml
-            for info in entries:
-                if info.filename.lower().endswith(".xml") or info.filename.lower().endswith(".rels"):
-                    xml_bytes = zf.read(info.filename)
+                if is_xml_part:
+                    xml_bytes = b"".join(xml_chunks)
                     try:
                         ET.fromstring(xml_bytes)
                     except DefusedXmlException as exc:
@@ -640,9 +665,19 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             justify-content: space-between;
             align-items: center;
         }
-        .doc-item a { color: var(--primary); text-decoration: none; font-weight: 600; }
+        .doc-item .doc-link-btn {
+            background: transparent;
+            border: none;
+            color: var(--primary);
+            font-weight: 600;
+            padding: 0;
+            cursor: pointer;
+            text-align: left;
+            font-size: 0.95rem;
+        }
+        .doc-item .doc-link-btn:hover { background: transparent; color: #7dd3fc; text-decoration: underline; }
         .doc-meta { font-size: 0.75rem; color: var(--text-muted); }
-        .doc-item button {
+        .doc-item .doc-del-btn {
             background: transparent;
             border: 1px solid var(--danger);
             color: var(--danger);
@@ -650,7 +685,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             border-radius: 4px;
             cursor: pointer;
         }
-        .doc-item button:hover { background: var(--danger); color: #fff; }
+        .doc-item .doc-del-btn:hover { background: var(--danger); color: #fff; }
         .search-box {
             display: flex;
             gap: 0.5rem;
@@ -828,21 +863,22 @@ async function loadDocuments() {
             li.className = 'doc-item';
 
             const infoDiv = document.createElement('div');
-            const link = document.createElement('a');
-            link.href = apiUrl(`api/v1/documents/${encodeURIComponent(doc.id)}/markdown`);
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            link.textContent = String(doc.title || '');
+            const viewBtn = document.createElement('button');
+            viewBtn.type = 'button';
+            viewBtn.className = 'doc-link-btn';
+            viewBtn.textContent = String(doc.title || '');
+            viewBtn.addEventListener('click', () => openDocumentMarkdown(String(doc.id || '')));
 
             const metaDiv = document.createElement('div');
             metaDiv.className = 'doc-meta';
             metaDiv.textContent = `${Number(doc.chunks || 0)} fragmentos | ${String(doc.created_at || '')}`;
 
-            infoDiv.appendChild(link);
+            infoDiv.appendChild(viewBtn);
             infoDiv.appendChild(metaDiv);
 
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
+            delBtn.className = 'doc-del-btn';
             delBtn.textContent = 'Borrar';
             delBtn.addEventListener('click', () => deleteDocument(String(doc.id || '')));
 
@@ -852,6 +888,25 @@ async function loadDocuments() {
         });
     } catch (err) {
         console.error(err);
+    }
+}
+
+async function openDocumentMarkdown(docId) {
+    try {
+        const res = await fetch(apiUrl(`api/v1/documents/${encodeURIComponent(docId)}/markdown`), {
+            headers: getAuthHeaders(),
+        });
+        if (!res.ok) {
+            showDanger('No autorizado o documento Markdown no disponible.');
+            return;
+        }
+        const htmlText = await res.text();
+        const blob = new Blob([htmlText], { type: 'text/html;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+        showDanger(`Error cargando documento Markdown: ${err.message}`);
     }
 }
 

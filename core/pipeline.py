@@ -238,18 +238,19 @@ class EnginePipeline:
     def _sanitizar_delimitadores_entrada(cls, texto: str) -> str:
         """
         Sanitizes input narrative or RAG context by normalizing Unicode and stripping
-        forged XML boundary/role tags to prevent Context Spoofing and Prompt Injection (LLM01 / LLM08).
+        forged XML boundary/role tags to fixed point to prevent nested tag smuggling
+        and Prompt Injection (LLM01 / LLM08 / AUD-003).
         """
         if not texto:
             return ""
         cleaned = cls._normalizar_y_limpiar_unicode(texto)
-        cleaned = DELIMITER_TAGS_PATTERN.sub("", cleaned)
-        cleaned = re.sub(
-            r"<<<NARRATIVA_CLINICA_(?:INICIO|FIN)>>>",
-            "",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
+        legacy_pat = re.compile(r"<<<NARRATIVA_CLINICA_(?:INICIO|FIN)>>>", re.IGNORECASE)
+        while True:
+            updated = DELIMITER_TAGS_PATTERN.sub("", cleaned)
+            updated = legacy_pat.sub("", updated)
+            if updated == cleaned:
+                break
+            cleaned = updated
         return cleaned.strip()
 
     @classmethod

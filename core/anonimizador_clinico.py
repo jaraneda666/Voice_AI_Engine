@@ -119,7 +119,7 @@ class AnonimizadorClinico:
 
             part_pattern = _build_accent_insensitive_pattern(parte_clean, word_boundary=True)
             if part_pattern.search(texto):
-                token_sub = f"[{part_prefix}_{idx}_{parte_norm.upper()}]"
+                token_sub = f"[{part_prefix}_PARTE_{idx}]"
                 texto = part_pattern.sub(token_sub, texto)
                 mapping[token_sub] = parte_clean
                 seen_normalized[parte_norm] = token_sub

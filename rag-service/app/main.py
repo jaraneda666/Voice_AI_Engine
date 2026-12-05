@@ -5,18 +5,22 @@ Cumplimiento: Ley N° 21.719 | OWASP Top 10 API Security | CIS Docker Benchmark
 """
 
 import gc
+import hmac
+import html
 import json
 import logging
 import math
 import os
 import re
+import unicodedata
 import uuid
-from collections import Counter
 import zipfile
-import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import defusedxml.ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 try:
     import docx
@@ -28,58 +32,175 @@ try:
 except ImportError:
     pypdf = None
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Security, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 import requests
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] [rag-service] %(message)s"
+    format="%(asctime)s [%(levelname)s] [rag-service] %(message)s",
 )
 logger = logging.getLogger("rag-service")
 
 # ------------------------------------------------------------------------------
-# Directorios de Almacenamiento
+# Directorios de Almacenamiento y Límites de Seguridad
 # ------------------------------------------------------------------------------
 DATA_DIR = Path(os.getenv("RAG_DATA_DIR", "/app/data"))
 MARKDOWN_DIR = DATA_DIR / "markdown"
 INDEX_FILE = DATA_DIR / "rag_index.json"
-TEMP_UPLOAD_DIR = Path("/tmp/rag_uploads")
+TEMP_UPLOAD_DIR = Path(os.getenv("RAG_TEMP_UPLOAD_DIR", "/tmp/rag_uploads"))
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MARKDOWN_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama-service:11434").rstrip("/")
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_RAG_UPLOAD_MB", "25")) * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MB streaming chunks (AUD-006)
 
+# ZIP bomb protection thresholds for DOCX archives (AUD-009)
+MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 100.0
+MAX_ZIP_ENTRIES = 1000
+
+# Unicode evasion and prompt-delimiter sanitization patterns (AUD-003)
+INVISIBLE_AND_CONTROL_PATTERN = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200B-\u200D\uFEFF\u2060\u00AD\u202A-\u202E\u2066-\u2069]"
+)
+DELIMITER_TAGS_PATTERN = re.compile(
+    r"<\s*/?\s*(?:trusted_rag_context|patient_clinical_narrative|system|assistant|user|instructions?|prompt|tool_call|function_call)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+class DocumentSecurityError(ValueError):
+    """Raised when an uploaded document fails structural security checks (ZIP bomb / XXE)."""
+
+
+def sanitize_ingested_text(text: str) -> str:
+    """
+    Applies Unicode NFKC normalization, strips invisible/control characters,
+    and removes forged XML prompt delimiters at ingestion time (AUD-003).
+    """
+    if not text:
+        return ""
+    normalized = unicodedata.normalize("NFKC", text)
+    cleaned = INVISIBLE_AND_CONTROL_PATTERN.sub("", normalized)
+    cleaned = DELIMITER_TAGS_PATTERN.sub("", cleaned)
+    cleaned = re.sub(r"<<<NARRATIVA_CLINICA_(?:INICIO|FIN)>>>", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def sanitize_display_title(raw_filename: Optional[str]) -> str:
+    """Derives a safe display title from the basename of an uploaded filename (AUD-004)."""
+    safe_base = Path(raw_filename or "document").name
+    stem = Path(safe_base).stem
+    stem = sanitize_ingested_text(stem)
+    stem = re.sub(r"[^A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ ._-]+", " ", stem)
+    stem = " ".join(stem.replace("_", " ").split())
+    if not stem:
+        return "Documento"
+    return stem[:120].title()
+
+
+# ------------------------------------------------------------------------------
+# FastAPI Application & Strict CORS Whitelist (AUD-006)
+# ------------------------------------------------------------------------------
 app = FastAPI(
     title="Voice AI RAG Context Engine",
     description="Servicio web para transformación de documentos a Markdown, destrucción de originales y recuperación semántica de contexto.",
-    version="1.0.0"
+    version="1.0.0",
 )
+
+allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "https://localhost:8443")
+allowed_origins = [
+    origin.strip()
+    for origin in allowed_origins_env.split(",")
+    if origin.strip() and origin.strip() != "*"
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
 # ------------------------------------------------------------------------------
-# Rutina de Destrucción Física del Archivo Original
+# Fail-Closed Bearer Authentication Dependency (AUD-001)
+# ------------------------------------------------------------------------------
+security_bearer = HTTPBearer(auto_error=False)
+
+
+def verify_internal_token(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+) -> str:
+    """
+    Enforces constant-time Bearer token validation against AI_ENGINE_INTERNAL_TOKEN.
+    Fail-closed by default: missing token configuration returns HTTP 503 unless
+    BOTH ALLOW_INSECURE_DEV_AUTH=true AND ENVIRONMENT=local are set explicitly.
+    """
+    expected_token = os.getenv("AI_ENGINE_INTERNAL_TOKEN", "").strip()
+    environment = os.getenv("ENVIRONMENT", "production").lower().strip()
+    allow_insecure_dev = os.getenv("ALLOW_INSECURE_DEV_AUTH", "false").lower().strip() == "true"
+
+    if not expected_token:
+        if allow_insecure_dev and environment == "local":
+            logger.warning("Autenticación RAG deshabilitada explícitamente en entorno local.")
+            return "dev-unauthenticated"
+        trace_id = uuid.uuid4().hex[:12]
+        logger.error(
+            "AI_ENGINE_INTERNAL_TOKEN no configurado en rag-service [trace_id=%s] (ENVIRONMENT=%s).",
+            trace_id,
+            environment,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Autenticación interna del servicio RAG no configurada (trace_id: {trace_id}).",
+        )
+
+    if (
+        not credentials
+        or not credentials.credentials
+        or not hmac.compare_digest(credentials.credentials.strip(), expected_token)
+    ):
+        logger.warning("Intento de acceso no autorizado a rag-service: Bearer token ausente o inválido.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Acceso no autorizado al servicio RAG: se requiere token Bearer válido.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return credentials.credentials.strip()
+
+
+# ------------------------------------------------------------------------------
+# Rutina de Destrucción Física del Archivo Original con Confinamiento (AUD-004)
 # ------------------------------------------------------------------------------
 def secure_shred_file(file_path: Path) -> None:
-    """Sobrescribe criptográficamente y elimina el archivo original de forma irreversible."""
-    if not file_path.exists():
-        return
+    """
+    Sobrescribe criptográficamente y elimina el archivo original de forma irreversible.
+    Verifica confinamiento estricto dentro de TEMP_UPLOAD_DIR antes de abrir o eliminar.
+    """
     try:
-        size = file_path.stat().st_size
+        canonical = file_path.resolve()
+        allowed_dir = TEMP_UPLOAD_DIR.resolve()
+        if not canonical.is_relative_to(allowed_dir) or canonical == allowed_dir:
+            logger.error("Alerta de seguridad: intento de destrucción fuera de TEMP_UPLOAD_DIR bloqueado.")
+            return
+
+        if not canonical.exists() or not canonical.is_file():
+            return
+
+        size = canonical.stat().st_size
         if size > 0:
-            with open(file_path, "ba+", buffering=0) as f:
+            with open(canonical, "r+b", buffering=0) as f:
                 f.seek(0)
                 f.write(b"\x00" * size)
                 f.flush()
@@ -90,14 +211,61 @@ def secure_shred_file(file_path: Path) -> None:
                 f.flush()
                 os.fsync(f.fileno())
 
-        os.unlink(file_path)
-        logger.info(f"Destrucción física completada: archivo original purgado ({file_path.name})")
+        os.unlink(canonical)
+        logger.info("Destrucción física completada: archivo original purgado (%s)", canonical.name)
     except Exception as e:
-        logger.error(f"Error en destrucción física de {file_path}: {e}")
-        if file_path.exists():
-            os.unlink(file_path)
+        logger.error("Error en destrucción física de archivo temporal: %s", e)
+        try:
+            canonical = file_path.resolve()
+            allowed_dir = TEMP_UPLOAD_DIR.resolve()
+            if canonical.is_relative_to(allowed_dir) and canonical != allowed_dir and canonical.exists():
+                os.unlink(canonical)
+        except Exception:
+            pass
     finally:
         gc.collect()
+
+
+# ------------------------------------------------------------------------------
+# Validación Estructural de Archivos DOCX (ZIP Bomb & XXE - AUD-009)
+# ------------------------------------------------------------------------------
+def _validate_docx_archive(file_path: Path) -> None:
+    """
+    Validates a DOCX ZIP archive against ZIP bombs and XML External Entity (XXE) payloads
+    using defusedxml before any extraction or parsing occurs.
+    """
+    try:
+        with zipfile.ZipFile(file_path, "r") as zf:
+            entries = zf.infolist()
+            if len(entries) > MAX_ZIP_ENTRIES:
+                raise DocumentSecurityError("El archivo DOCX excede el número máximo de entradas permitidas.")
+
+            total_uncompressed = 0
+            for info in entries:
+                if info.file_size > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise DocumentSecurityError("Una entrada del archivo DOCX excede el tamaño máximo permitido.")
+                total_uncompressed += info.file_size
+                if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise DocumentSecurityError("El tamaño descomprimido total del DOCX excede el límite seguro.")
+                if info.compress_size == 0 and info.file_size > 0:
+                    raise DocumentSecurityError("Relación de compresión anómala detectada en archivo DOCX.")
+                if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_ZIP_COMPRESSION_RATIO:
+                    raise DocumentSecurityError("Posible ZIP bomb detectado por relación de compresión excesiva.")
+
+            # Validate XML parts against XXE / DTD entity expansion via defusedxml
+            for info in entries:
+                if info.filename.lower().endswith(".xml") or info.filename.lower().endswith(".rels"):
+                    xml_bytes = zf.read(info.filename)
+                    try:
+                        ET.fromstring(xml_bytes)
+                    except DefusedXmlException as exc:
+                        raise DocumentSecurityError("Entidad XML prohibida o DTD detectada en DOCX (XXE).") from exc
+                    except ET.ParseError as exc:
+                        raise DocumentSecurityError("Estructura XML malformada en archivo DOCX.") from exc
+    except DocumentSecurityError:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise DocumentSecurityError("El archivo DOCX no posee una estructura ZIP válida.") from exc
 
 
 # ------------------------------------------------------------------------------
@@ -122,7 +290,7 @@ def pdf_to_markdown(file_path: Path, title: str) -> str:
             if len(md_lines) > 2:
                 return "\n".join(md_lines)
         except Exception as e:
-            logger.warning(f"Error procesando PDF con pypdf ({e}). Intentando extracción por flujos...")
+            logger.warning("Error procesando PDF con pypdf (%s). Intentando extracción por flujos...", e)
 
     # Fallback determinista para extracción de texto en streams de PDF
     try:
@@ -133,7 +301,6 @@ def pdf_to_markdown(file_path: Path, title: str) -> str:
         for s in stream_matches:
             try:
                 decompressed = zlib.decompress(s)
-                # Extraer texto entre paréntesis en operadores Tj o TJ
                 tj_matches = re.findall(rb"\((.*?)\)\s*Tj", decompressed)
                 for tm in tj_matches:
                     decoded = tm.decode("latin1", errors="ignore").strip()
@@ -143,17 +310,20 @@ def pdf_to_markdown(file_path: Path, title: str) -> str:
                 continue
 
         if extracted_texts:
-            md_lines.append(f"\n## Contenido Extraído\n")
+            md_lines.append("\n## Contenido Extraído\n")
             md_lines.append(" ".join(extracted_texts))
             return "\n".join(md_lines)
     except Exception as e:
-        logger.error(f"Falla total en extracción de PDF: {e}")
+        logger.error("Falla total en extracción de PDF: %s", e)
 
     md_lines.append("\n*Contenido del documento en formato PDF indexado para contexto.*\n")
     return "\n".join(md_lines)
 
 
 def docx_to_markdown(file_path: Path, title: str) -> str:
+    # Enforce ZIP bomb and XXE checks before any parser touches the file (AUD-009)
+    _validate_docx_archive(file_path)
+
     md_lines = [f"# {title}\n", f"*Documento clínico convertido automáticamente el {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*\n"]
 
     # 1. Intento con python-docx si está disponible
@@ -187,9 +357,9 @@ def docx_to_markdown(file_path: Path, title: str) -> str:
             if len(md_lines) > 2:
                 return "\n".join(md_lines)
         except Exception as e:
-            logger.warning(f"Error con python-docx ({e}). Recurriendo al parser nativo ZIP+XML...")
+            logger.warning("Error con python-docx (%s). Recurriendo al parser nativo seguro ZIP+defusedxml...", e)
 
-    # 2. Parser nativo ZIP + XML (100% portable, cero dependencias)
+    # 2. Parser nativo ZIP + defusedxml (sin XXE)
     try:
         with zipfile.ZipFile(file_path, "r") as z:
             if "word/document.xml" in z.namelist():
@@ -210,8 +380,10 @@ def docx_to_markdown(file_path: Path, title: str) -> str:
                         if cells:
                             md_lines.append("| " + " | ".join(cells) + " |")
                 return "\n".join(md_lines)
+    except DefusedXmlException as exc:
+        raise DocumentSecurityError("Entidad XML prohibida detectada en DOCX (XXE).") from exc
     except Exception as e:
-        logger.error(f"Falla en extracción nativa DOCX: {e}")
+        logger.error("Falla en extracción nativa DOCX: %s", e)
 
     md_lines.append("\n*Contenido del documento DOCX procesado para recuperación semántica.*\n")
     return "\n".join(md_lines)
@@ -251,7 +423,7 @@ class VectorRAGIndex:
                 self.documents = data.get("documents", {})
                 self.chunks = data.get("chunks", [])
             except Exception as e:
-                logger.error(f"Error cargando índice RAG: {e}")
+                logger.error("Error cargando índice RAG: %s", e)
                 self.documents = {}
                 self.chunks = []
 
@@ -260,15 +432,18 @@ class VectorRAGIndex:
             data = {"documents": self.documents, "chunks": self.chunks}
             self.index_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as e:
-            logger.error(f"Error guardando índice RAG: {e}")
+            logger.error("Error guardando índice RAG: %s", e)
 
     def chunk_markdown(self, doc_id: str, title: str, md_text: str, chunk_size: int = 600, overlap: int = 100):
-        # Partición semántica respetando saltos de sección
-        sections = re.split(r"\n(?=##?#?\s)", md_text)
+        # Sanitize title and markdown content before chunking/persisting (AUD-003)
+        safe_title = sanitize_ingested_text(title)
+        safe_md_text = sanitize_ingested_text(md_text)
+
+        sections = re.split(r"\n(?=##?#?\s)", safe_md_text)
         new_chunks = []
 
         for s_idx, sec in enumerate(sections):
-            sec_clean = sec.strip()
+            sec_clean = sanitize_ingested_text(sec)
             if not sec_clean:
                 continue
 
@@ -280,24 +455,22 @@ class VectorRAGIndex:
             while current_pos < len(words):
                 end_pos = min(current_pos + chunk_size, len(words))
                 chunk_words = words[current_pos:end_pos]
-                chunk_text = " ".join(chunk_words)
+                chunk_text = sanitize_ingested_text(" ".join(chunk_words))
 
-                # Generar embedding vectorial
                 vector = self._compute_embedding(chunk_text)
 
                 new_chunks.append({
                     "id": f"{doc_id}_{s_idx}_{current_pos}",
                     "doc_id": doc_id,
-                    "title": title,
+                    "title": safe_title,
                     "text": chunk_text,
-                    "vector": vector
+                    "vector": vector,
                 })
 
                 if end_pos >= len(words):
                     break
                 current_pos += max(chunk_size - overlap, 50)
 
-        # Eliminar chunks previos del mismo doc
         self.chunks = [c for c in self.chunks if c.get("doc_id") != doc_id]
         self.chunks.extend(new_chunks)
         self.save()
@@ -309,12 +482,12 @@ class VectorRAGIndex:
             resp = requests.post(
                 f"{OLLAMA_URL}/api/embeddings",
                 json={"model": os.getenv("EMBED_MODEL", "llama3.1:8b-instruct-q4_K_M"), "prompt": text[:500]},
-                timeout=5
+                timeout=5,
             )
             if resp.status_code == 200:
                 emb = resp.json().get("embedding")
                 if emb and isinstance(emb, list):
-                    return emb[:64]  # Truncado eficiente para indexación en memoria
+                    return emb[:64]
         except Exception:
             pass
 
@@ -336,7 +509,6 @@ class VectorRAGIndex:
 
         for c in self.chunks:
             c_vec = c.get("vector", [])
-            # Similitud de Coseno
             dot = sum(a * b for a, b in zip(q_vec, c_vec))
             results.append((dot, c))
 
@@ -346,7 +518,7 @@ class VectorRAGIndex:
                 "score": round(score, 4),
                 "title": chunk["title"],
                 "text": chunk["text"],
-                "doc_id": chunk["doc_id"]
+                "doc_id": chunk["doc_id"],
             }
             for score, chunk in results[:top_k]
         ]
@@ -364,7 +536,7 @@ class QueryRequest(BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# Interfaz Web (Dashboard RAG)
+# Interfaz Web Segura (Dashboard RAG - Zero innerHTML / CSP script-src 'self' - AUD-005)
 # ------------------------------------------------------------------------------
 HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="es">
@@ -372,7 +544,6 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Motor RAG - Voice AI Engine</title>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
             --bg: #0b0f19;
@@ -387,7 +558,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
-            font-family: 'Outfit', sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             background: var(--bg);
             color: var(--text);
             min-height: 100vh;
@@ -470,6 +641,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             align-items: center;
         }
         .doc-item a { color: var(--primary); text-decoration: none; font-weight: 600; }
+        .doc-meta { font-size: 0.75rem; color: var(--text-muted); }
         .doc-item button {
             background: transparent;
             border: 1px solid var(--danger);
@@ -505,6 +677,10 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             line-height: 1.4;
         }
         .snippet-title { font-weight: 700; color: var(--primary); margin-bottom: 0.3rem; }
+        .snippet-score { font-size: 0.75rem; color: var(--text-muted); font-weight: normal; margin-left: 0.4rem; }
+        .snippet-body { white-space: pre-wrap; }
+        .muted-msg { color: var(--text-muted); font-size: 0.85rem; }
+        .error-msg { color: var(--danger); font-size: 0.85rem; }
         .shred-badge {
             display: inline-flex;
             align-items: center;
@@ -519,26 +695,24 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     <div class="container">
         <header>
             <div>
-                <h1>Motor RAG & Ingesta Documental</h1>
+                <h1>Motor RAG &amp; Ingesta Documental</h1>
                 <p style="color: var(--text-muted); font-size: 0.9rem;">Voice AI Engine - Private Clinical Knowledge Base</p>
             </div>
             <span class="badge">Hardware Agnostic: CPU / GPU</span>
         </header>
 
         <div class="grid">
-            <!-- Columna 1: Subida de Documentos -->
             <div class="card">
                 <h2>1. Subir y Transformar a Markdown</h2>
                 <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 1rem;">
                     Formatos: <strong>PDF, DOCX o TXT</strong>. El archivo original se destruye físicamente tras la conversión; sólo se conserva el Markdown indexado.
                 </p>
-                <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
-                    <span style="font-size: 2rem;">📄</span>
+                <div class="dropzone" id="dropzone">
                     <p id="dropText">Arrastra un archivo o haz clic para seleccionarlo</p>
-                    <span class="shred-badge">🛡️ Destrucción física del original activa</span>
-                    <input type="file" id="fileInput" accept=".pdf,.docx,.txt" onchange="handleFileSelect(this)">
+                    <span class="shred-badge">Destrucción física del original activa</span>
+                    <input type="file" id="fileInput" accept=".pdf,.docx,.txt">
                 </div>
-                <button class="btn" id="uploadBtn" onclick="uploadDocument()" style="display: none;">Transformar e Indexar</button>
+                <button class="btn" id="uploadBtn" style="display: none;">Transformar e Indexar</button>
                 <div class="alert alert-success" id="successAlert"></div>
                 <div class="alert alert-danger" id="dangerAlert"></div>
 
@@ -546,18 +720,17 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 <ul class="doc-list" id="docList"></ul>
             </div>
 
-            <!-- Columna 2: Búsqueda y Recuperación Semántica -->
             <div class="card">
                 <h2>2. Probar Recuperación Semántica</h2>
                 <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 1rem;">
                     Simula la inyección de contexto RAG que recibe el LLM de Ollama para estructurar o enriquecer registros.
                 </p>
                 <div class="search-box">
-                    <input type="text" id="queryInput" placeholder="Ej: protocolo craving, recaídas, fármacos..." onkeypress="if(event.key==='Enter') searchContext()">
-                    <button class="btn" onclick="searchContext()">Buscar</button>
+                    <input type="text" id="queryInput" placeholder="Ej: protocolo craving, recaídas, fármacos...">
+                    <button class="btn" id="searchBtn">Buscar</button>
                 </div>
                 <div id="resultsList">
-                    <p style="color: var(--text-muted); font-size: 0.85rem; text-align: center; margin-top: 2rem;">
+                    <p class="muted-msg" style="text-align: center; margin-top: 2rem;">
                         Realiza una búsqueda para ver los fragmentos de Markdown que se inyectarán como contexto.
                     </p>
                 </div>
@@ -565,126 +738,241 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         </div>
     </div>
 
-    <script>
-        let selectedFile = null;
-        const BASE_PATH = window.location.pathname.endsWith('/') ? window.location.pathname : window.location.pathname + '/';
-        const apiUrl = (path) => `${BASE_PATH}${path.replace(/^\//, '')}`;
-
-        function handleFileSelect(input) {
-            if (input.files && input.files[0]) {
-                selectedFile = input.files[0];
-                document.getElementById('dropText').innerText = `Seleccionado: ${selectedFile.name} (${(selectedFile.size/1024).toFixed(1)} KB)`;
-                document.getElementById('uploadBtn').style.display = 'block';
-            }
-        }
-
-        async function uploadDocument() {
-            if (!selectedFile) return;
-            const btn = document.getElementById('uploadBtn');
-            btn.disabled = true;
-            btn.innerText = "Transformando y destruyendo original...";
-
-            const formData = new FormData();
-            formData.append("file", selectedFile);
-
-            try {
-                const res = await fetch(apiUrl("api/v1/upload"), { method: "POST", body: formData });
-                const data = await res.json();
-                if (res.ok) {
-                    showSuccess(`✅ ${data.message} (${data.chunks_indexed} fragmentos indexados). Original destruido.`);
-                    selectedFile = null;
-                    document.getElementById('fileInput').value = "";
-                    document.getElementById('dropText').innerText = "Arrastra un archivo o haz clic para seleccionarlo";
-                    btn.style.display = 'none';
-                    loadDocuments();
-                } else {
-                    showDanger(`❌ Error: ${data.detail || 'Falla al procesar el archivo'}`);
-                }
-            } catch (err) {
-                showDanger(`❌ Error de red: ${err.message}`);
-            } finally {
-                btn.disabled = false;
-                btn.innerText = "Transformar e Indexar";
-            }
-        }
-
-        async function loadDocuments() {
-            try {
-                const res = await fetch(apiUrl("api/v1/documents"));
-                const docs = await res.json();
-                const list = document.getElementById('docList');
-                if (docs.length === 0) {
-                    list.innerHTML = `<li style="color: var(--text-muted); font-size: 0.85rem;">No hay documentos indexados aún.</li>`;
-                    return;
-                }
-                list.innerHTML = docs.map(d => `
-                    <li class="doc-item">
-                        <div>
-                            <a href="${apiUrl(`api/v1/documents/${d.id}/markdown`)}" target="_blank">${d.title}</a>
-                            <div style="font-size: 0.75rem; color: var(--text-muted);">${d.chunks} fragmentos | ${d.created_at}</div>
-                        </div>
-                        <button onclick="deleteDocument('${d.id}')">Borrar</button>
-                    </li>
-                `).join('');
-            } catch (err) {
-                console.error(err);
-            }
-        }
-
-        async function deleteDocument(docId) {
-            if (!confirm("¿Deseas eliminar este documento Markdown del índice?")) return;
-            try {
-                const res = await fetch(apiUrl(`api/v1/documents/${docId}`), { method: "DELETE" });
-                if (res.ok) loadDocuments();
-            } catch (err) { alert(err.message); }
-        }
-
-        async function searchContext() {
-            const query = document.getElementById('queryInput').value.trim();
-            if (!query) return;
-            const container = document.getElementById('resultsList');
-            container.innerHTML = `<p style="color: var(--text-muted); font-size: 0.85rem;">Buscando contexto relevante...</p>`;
-
-            try {
-                const res = await fetch(apiUrl("api/v1/query"), {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ query, top_k: 3 })
-                });
-                const data = await res.json();
-                if (data.results.length === 0) {
-                    container.innerHTML = `<p style="color: var(--text-muted); font-size: 0.85rem;">No se encontraron fragmentos relevantes para esta consulta.</p>`;
-                    return;
-                }
-                container.innerHTML = data.results.map(r => `
-                    <div class="snippet">
-                        <div class="snippet-title">${r.title} <span style="font-size: 0.75rem; color: var(--text-muted); font-weight: normal;">(Score: ${r.score})</span></div>
-                        <p style="white-space: pre-wrap;">${r.text}</p>
-                    </div>
-                `).join('');
-            } catch (err) {
-                container.innerHTML = `<p style="color: var(--danger); font-size: 0.85rem;">Error: ${err.message}</p>`;
-            }
-        }
-
-        function showSuccess(msg) {
-            const el = document.getElementById('successAlert');
-            el.innerText = msg;
-            el.style.display = 'block';
-            setTimeout(() => el.style.display = 'none', 6000);
-        }
-
-        function showDanger(msg) {
-            const el = document.getElementById('dangerAlert');
-            el.innerText = msg;
-            el.style.display = 'block';
-            setTimeout(() => el.style.display = 'none', 6000);
-        }
-
-        loadDocuments();
-    </script>
+    <script src="static/dashboard.js"></script>
 </body>
 </html>
+"""
+
+DASHBOARD_JS = """'use strict';
+
+let selectedFile = null;
+const BASE_PATH = window.location.pathname.endsWith('/') ? window.location.pathname : window.location.pathname + '/';
+const apiUrl = (path) => `${BASE_PATH}${path.replace(/^\\//, '')}`;
+
+function clearElement(el) {
+    while (el.firstChild) {
+        el.removeChild(el.firstChild);
+    }
+}
+
+function getAuthHeaders() {
+    const token = window.sessionStorage.getItem('rag_internal_token') || '';
+    return token ? { 'Authorization': `Bearer ${token}` } : {};
+}
+
+function handleFileSelect(input) {
+    if (input.files && input.files[0]) {
+        selectedFile = input.files[0];
+        document.getElementById('dropText').textContent =
+            `Seleccionado: ${selectedFile.name} (${(selectedFile.size / 1024).toFixed(1)} KB)`;
+        document.getElementById('uploadBtn').style.display = 'block';
+    }
+}
+
+async function uploadDocument() {
+    if (!selectedFile) return;
+    const btn = document.getElementById('uploadBtn');
+    btn.disabled = true;
+    btn.textContent = 'Transformando y destruyendo original...';
+
+    const formData = new FormData();
+    formData.append('file', selectedFile);
+
+    try {
+        const res = await fetch(apiUrl('api/v1/upload'), {
+            method: 'POST',
+            headers: getAuthHeaders(),
+            body: formData,
+        });
+        const data = await res.json();
+        if (res.ok) {
+            showSuccess(`${data.message} (${data.chunks_indexed} fragmentos indexados). Original destruido.`);
+            selectedFile = null;
+            document.getElementById('fileInput').value = '';
+            document.getElementById('dropText').textContent = 'Arrastra un archivo o haz clic para seleccionarlo';
+            btn.style.display = 'none';
+            loadDocuments();
+        } else {
+            showDanger(`Error: ${data.detail || 'Falla al procesar el archivo'}`);
+        }
+    } catch (err) {
+        showDanger(`Error de red: ${err.message}`);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Transformar e Indexar';
+    }
+}
+
+async function loadDocuments() {
+    const list = document.getElementById('docList');
+    clearElement(list);
+    try {
+        const res = await fetch(apiUrl('api/v1/documents'), { headers: getAuthHeaders() });
+        if (!res.ok) {
+            const li = document.createElement('li');
+            li.className = 'error-msg';
+            li.textContent = 'Autenticación requerida para listar documentos.';
+            list.appendChild(li);
+            return;
+        }
+        const docs = await res.json();
+        if (!Array.isArray(docs) || docs.length === 0) {
+            const li = document.createElement('li');
+            li.className = 'muted-msg';
+            li.textContent = 'No hay documentos indexados aún.';
+            list.appendChild(li);
+            return;
+        }
+        docs.forEach((doc) => {
+            const li = document.createElement('li');
+            li.className = 'doc-item';
+
+            const infoDiv = document.createElement('div');
+            const link = document.createElement('a');
+            link.href = apiUrl(`api/v1/documents/${encodeURIComponent(doc.id)}/markdown`);
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = String(doc.title || '');
+
+            const metaDiv = document.createElement('div');
+            metaDiv.className = 'doc-meta';
+            metaDiv.textContent = `${Number(doc.chunks || 0)} fragmentos | ${String(doc.created_at || '')}`;
+
+            infoDiv.appendChild(link);
+            infoDiv.appendChild(metaDiv);
+
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.textContent = 'Borrar';
+            delBtn.addEventListener('click', () => deleteDocument(String(doc.id || '')));
+
+            li.appendChild(infoDiv);
+            li.appendChild(delBtn);
+            list.appendChild(li);
+        });
+    } catch (err) {
+        console.error(err);
+    }
+}
+
+async function deleteDocument(docId) {
+    if (!window.confirm('¿Deseas eliminar este documento Markdown del índice?')) return;
+    try {
+        const res = await fetch(apiUrl(`api/v1/documents/${encodeURIComponent(docId)}`), {
+            method: 'DELETE',
+            headers: getAuthHeaders(),
+        });
+        if (res.ok) loadDocuments();
+    } catch (err) {
+        showDanger(`Error eliminando documento: ${err.message}`);
+    }
+}
+
+async function searchContext() {
+    const query = document.getElementById('queryInput').value.trim();
+    if (!query) return;
+    const container = document.getElementById('resultsList');
+    clearElement(container);
+
+    const loadingP = document.createElement('p');
+    loadingP.className = 'muted-msg';
+    loadingP.textContent = 'Buscando contexto relevante...';
+    container.appendChild(loadingP);
+
+    try {
+        const res = await fetch(apiUrl('api/v1/query'), {
+            method: 'POST',
+            headers: Object.assign({ 'Content-Type': 'application/json' }, getAuthHeaders()),
+            body: JSON.stringify({ query, top_k: 3 }),
+        });
+        const data = await res.json();
+        clearElement(container);
+
+        if (!res.ok) {
+            const errP = document.createElement('p');
+            errP.className = 'error-msg';
+            errP.textContent = `Error: ${data.detail || 'Solicitud rechazada'}`;
+            container.appendChild(errP);
+            return;
+        }
+
+        const results = Array.isArray(data.results) ? data.results : [];
+        if (results.length === 0) {
+            const emptyP = document.createElement('p');
+            emptyP.className = 'muted-msg';
+            emptyP.textContent = 'No se encontraron fragmentos relevantes para esta consulta.';
+            container.appendChild(emptyP);
+            return;
+        }
+
+        results.forEach((item) => {
+            const snippet = document.createElement('div');
+            snippet.className = 'snippet';
+
+            const titleDiv = document.createElement('div');
+            titleDiv.className = 'snippet-title';
+            titleDiv.textContent = String(item.title || '');
+
+            const scoreSpan = document.createElement('span');
+            scoreSpan.className = 'snippet-score';
+            scoreSpan.textContent = `(Score: ${String(item.score ?? '')})`;
+            titleDiv.appendChild(scoreSpan);
+
+            const bodyP = document.createElement('p');
+            bodyP.className = 'snippet-body';
+            bodyP.textContent = String(item.text || '');
+
+            snippet.appendChild(titleDiv);
+            snippet.appendChild(bodyP);
+            container.appendChild(snippet);
+        });
+    } catch (err) {
+        clearElement(container);
+        const errP = document.createElement('p');
+        errP.className = 'error-msg';
+        errP.textContent = `Error: ${err.message}`;
+        container.appendChild(errP);
+    }
+}
+
+function showSuccess(msg) {
+    const el = document.getElementById('successAlert');
+    el.textContent = msg;
+    el.style.display = 'block';
+    setTimeout(() => { el.style.display = 'none'; }, 6000);
+}
+
+function showDanger(msg) {
+    const el = document.getElementById('dangerAlert');
+    el.textContent = msg;
+    el.style.display = 'block';
+    setTimeout(() => { el.style.display = 'none'; }, 6000);
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('fileInput');
+    const uploadBtn = document.getElementById('uploadBtn');
+    const queryInput = document.getElementById('queryInput');
+    const searchBtn = document.getElementById('searchBtn');
+
+    if (dropzone && fileInput) {
+        dropzone.addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', () => handleFileSelect(fileInput));
+    }
+    if (uploadBtn) {
+        uploadBtn.addEventListener('click', uploadDocument);
+    }
+    if (searchBtn) {
+        searchBtn.addEventListener('click', searchContext);
+    }
+    if (queryInput) {
+        queryInput.addEventListener('keypress', (ev) => {
+            if (ev.key === 'Enter') searchContext();
+        });
+    }
+    loadDocuments();
+});
 """
 
 
@@ -692,9 +980,15 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 # Endpoints
 # ------------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse, tags=["Dashboard Web"])
-def serve_dashboard():
-    """Interfaz Web para subida de documentos, visualización de Markdown y pruebas de RAG."""
+def serve_dashboard(_auth: str = Depends(verify_internal_token)):
+    """Interfaz Web protegida para administración de documentos RAG."""
     return HTMLResponse(content=HTML_DASHBOARD)
+
+
+@app.get("/static/dashboard.js", tags=["Dashboard Web"])
+def serve_dashboard_js():
+    """Script estático del dashboard compatible con CSP script-src 'self'."""
+    return Response(content=DASHBOARD_JS, media_type="application/javascript; charset=utf-8")
 
 
 @app.get("/health", tags=["Salud"])
@@ -704,61 +998,88 @@ def health_check():
         "service": "voice-rag-service",
         "documents_count": len(rag_index.documents),
         "chunks_indexed": len(rag_index.chunks),
-        "storage": str(DATA_DIR),
-        "destruction_policy": "Sobrescritura fisica activa tras transformacion a Markdown"
+        "destruction_policy": "Sobrescritura fisica activa tras transformacion a Markdown",
     }
 
 
 @app.post("/api/v1/upload", tags=["Ingesta RAG"])
-async def upload_and_convert_document(file: UploadFile = File(...)):
+async def upload_and_convert_document(
+    file: UploadFile = File(...),
+    _auth: str = Depends(verify_internal_token),
+):
     """
-    Sube un archivo (.pdf, .docx, .txt), lo convierte a Markdown estructurado,
-    destruye físicamente el archivo original e indexa los fragmentos en el motor RAG.
+    Sube un archivo (.pdf, .docx, .txt) con control estricto de tamaño en streaming (AUD-006),
+    confinamiento de ruta (AUD-004), validación anti-XXE/ZIP-bomb (AUD-009) y sanitización
+    contra inyección indirecta (AUD-003). Destruye físicamente el archivo original al finalizar.
     """
-    filename = file.filename or "documento.txt"
-    ext = os.path.splitext(filename)[1].lower()
-    allowed_exts = {".pdf", ".docx", ".txt"}
+    raw_name = Path(file.filename or "document.txt").name
+    safe_ext = Path(raw_name).suffix.lower()
 
-    if ext not in allowed_exts:
+    if safe_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Formato no soportado ({ext}). Formatos permitidos: PDF, DOCX, TXT."
+            detail="Formato de documento no soportado. Formatos permitidos: PDF, DOCX, TXT.",
         )
 
     doc_id = uuid.uuid4().hex[:12]
-    temp_original_path = TEMP_UPLOAD_DIR / f"{doc_id}_{filename}"
-    clean_title = os.path.splitext(filename)[0].replace("_", " ").title()
+    temp_root = TEMP_UPLOAD_DIR.resolve()
+    temp_root.mkdir(parents=True, exist_ok=True)
+    temp_original_path = (temp_root / f"{doc_id}{safe_ext}").resolve()
+    if not temp_original_path.is_relative_to(temp_root):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ruta temporal de documento no permitida.",
+        )
+
+    clean_title = sanitize_display_title(raw_name)
 
     try:
-        # 1. Guardar temporalmente para conversión
-        content_bytes = await file.read()
+        # 1. Streaming write with immediate HTTP 413 cutoff (AUD-006)
+        bytes_read = 0
         with open(temp_original_path, "wb") as f:
-            f.write(content_bytes)
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                if bytes_read > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="El documento excede el límite máximo permitido de 25 MB.",
+                    )
+                f.write(chunk)
 
-        # 2. Conversión a Markdown según tipo MIME
-        if ext == ".pdf":
+        # 2. Conversión a Markdown según extensión validada
+        if safe_ext == ".pdf":
             markdown_content = pdf_to_markdown(temp_original_path, clean_title)
-        elif ext == ".docx":
+        elif safe_ext == ".docx":
             markdown_content = docx_to_markdown(temp_original_path, clean_title)
         else:
             markdown_content = txt_to_markdown(temp_original_path, clean_title)
 
-        # 3. Guardar archivo Markdown definitivo
+        # 3. Sanitización de ingesta (NFKC + control-char + XML delimiter stripping - AUD-003)
+        markdown_content = sanitize_ingested_text(markdown_content)
+
+        # 4. Guardar archivo Markdown definitivo con confinamiento de ruta
         md_filename = f"{doc_id}.md"
-        final_md_path = MARKDOWN_DIR / md_filename
+        md_root = MARKDOWN_DIR.resolve()
+        md_root.mkdir(parents=True, exist_ok=True)
+        final_md_path = (md_root / md_filename).resolve()
+        if not final_md_path.is_relative_to(md_root):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ruta Markdown inválida.")
         final_md_path.write_text(markdown_content, encoding="utf-8")
 
-        # 4. Particionar e Indexar en el motor vectorial
+        # 5. Particionar e Indexar en el motor vectorial
         chunks_count = rag_index.chunk_markdown(doc_id, clean_title, markdown_content)
 
-        # 5. Registrar documento en metadatos
+        # 6. Registrar documento en metadatos
         rag_index.documents[doc_id] = {
             "id": doc_id,
             "title": clean_title,
             "filename": md_filename,
-            "original_type": ext,
+            "original_type": safe_ext,
             "chunks": chunks_count,
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M")
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
         rag_index.save()
 
@@ -767,14 +1088,23 @@ async def upload_and_convert_document(file: UploadFile = File(...)):
             "message": f"Documento '{clean_title}' transformado a Markdown exitosamente.",
             "doc_id": doc_id,
             "original_destroyed": True,
-            "chunks_indexed": chunks_count
+            "chunks_indexed": chunks_count,
         }
 
+    except DocumentSecurityError as sec_exc:
+        logger.warning("Documento rechazado por validación estructural (%s): %s", doc_id, sec_exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El documento fue rechazado por validación de seguridad estructural.",
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.error(f"Error procesando {filename}: {exc}")
+        trace_id = uuid.uuid4().hex[:12]
+        logger.error("Error procesando documento [trace_id=%s]: %s", trace_id, exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error durante la transformación a Markdown: {str(exc)}"
+            detail=f"Error interno durante la transformación a Markdown (trace_id: {trace_id}).",
         )
     finally:
         # CUMPLIMIENTO ESTRICTO: Destrucción física del archivo original (PDF, DOCX o TXT)
@@ -782,51 +1112,66 @@ async def upload_and_convert_document(file: UploadFile = File(...)):
 
 
 @app.post("/api/v1/query", tags=["Consulta RAG"])
-def query_rag_context(req: QueryRequest):
+def query_rag_context(
+    req: QueryRequest,
+    _auth: str = Depends(verify_internal_token),
+):
     """Recupera fragmentos relevantes de Markdown para inyectar como contexto al LLM."""
     results = rag_index.query(req.query, top_k=req.top_k)
     return {
         "query": req.query,
         "results_count": len(results),
-        "results": results
+        "results": results,
     }
 
 
 @app.get("/api/v1/documents", tags=["Documentos"])
-def list_documents():
+def list_documents(_auth: str = Depends(verify_internal_token)):
     """Lista todos los documentos Markdown indexados en el sistema."""
     return list(rag_index.documents.values())
 
 
 @app.get("/api/v1/documents/{doc_id}/markdown", response_class=HTMLResponse, tags=["Documentos"])
-def get_document_markdown(doc_id: str):
-    """Muestra el contenido Markdown convertido del documento."""
+def get_document_markdown(
+    doc_id: str,
+    _auth: str = Depends(verify_internal_token),
+):
+    """Muestra el contenido Markdown convertido del documento con escape HTML estricto (AUD-005)."""
     doc = rag_index.documents.get(doc_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento no encontrado.")
 
-    md_path = MARKDOWN_DIR / doc["filename"]
-    if not md_path.exists():
+    md_root = MARKDOWN_DIR.resolve()
+    md_path = (md_root / doc["filename"]).resolve()
+    if not md_path.is_relative_to(md_root) or not md_path.exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Archivo Markdown no disponible.")
 
     raw_md = md_path.read_text(encoding="utf-8")
-    escaped_md = raw_md.replace("<", "&lt;").replace(">", "&gt;")
-    html = f"""<!DOCTYPE html>
-    <html><head><meta charset='utf-8'><title>{doc['title']} - Markdown</title>
-    <style>body {{ font-family: monospace; background: #0f172a; color: #f8fafc; padding: 2rem; line-height: 1.5; }}
-    pre {{ white-space: pre-wrap; }}</style></head><body><pre>{escaped_md}</pre></body></html>"""
-    return HTMLResponse(content=html)
+    escaped_title = html.escape(str(doc["title"]), quote=True)
+    escaped_md = html.escape(raw_md, quote=False)
+    rendered_html = (
+        "<!DOCTYPE html>"
+        f"<html><head><meta charset='utf-8'><title>{escaped_title} - Markdown</title>"
+        "<style>body { font-family: monospace; background: #0f172a; color: #f8fafc; padding: 2rem; line-height: 1.5; }"
+        "pre { white-space: pre-wrap; }</style></head>"
+        f"<body><pre>{escaped_md}</pre></body></html>"
+    )
+    return HTMLResponse(content=rendered_html)
 
 
 @app.delete("/api/v1/documents/{doc_id}", tags=["Documentos"])
-def delete_document(doc_id: str):
+def delete_document(
+    doc_id: str,
+    _auth: str = Depends(verify_internal_token),
+):
     """Elimina el archivo Markdown y sus índices vectoriales."""
     if doc_id not in rag_index.documents:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento no encontrado.")
 
     doc = rag_index.documents.pop(doc_id)
-    md_path = MARKDOWN_DIR / doc["filename"]
-    if md_path.exists():
+    md_root = MARKDOWN_DIR.resolve()
+    md_path = (md_root / doc["filename"]).resolve()
+    if md_path.is_relative_to(md_root) and md_path.exists():
         md_path.unlink()
 
     rag_index.chunks = [c for c in rag_index.chunks if c.get("doc_id") != doc_id]

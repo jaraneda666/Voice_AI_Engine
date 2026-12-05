@@ -8,7 +8,9 @@ import asyncio
 import hmac
 import logging
 import os
-from typing import Any, Dict, Optional
+import uuid
+from typing import Any, Optional
+
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Security, UploadFile, status
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +22,9 @@ from core.pipeline import EnginePipeline
 
 logger = logging.getLogger("Voice_AI_Engine.API")
 
+MAX_AUDIO_UPLOAD_BYTES = int(os.getenv("MAX_AUDIO_SIZE_MB", "50")) * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MB streaming chunks (AUD-006)
+
 app = FastAPI(
     title="Voice AI Engine API",
     description="Internal API for volatile phonetic speech-to-text, anonymization, and clinical standardization via local AI.",
@@ -27,14 +32,17 @@ app = FastAPI(
 )
 
 # ------------------------------------------------------------------------------
-# CORS: Whitelist estricta de orígenes (OWASP Top 10 API Security / CWE-942)
-# Se elimina allow_origins=["*"] junto a allow_credentials=True (TKAI-003)
+# CORS: Strict origin whitelist (OWASP Top 10 API Security / CWE-942)
 # ------------------------------------------------------------------------------
 allowed_origins_env = os.getenv(
     "ALLOWED_ORIGINS",
     "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
 )
-allowed_origins = [origin.strip() for origin in allowed_origins_env.split(",") if origin.strip()]
+allowed_origins = [
+    origin.strip()
+    for origin in allowed_origins_env.split(",")
+    if origin.strip() and origin.strip() != "*"
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,7 +55,8 @@ app.add_middleware(
 pipeline = EnginePipeline()
 
 # ------------------------------------------------------------------------------
-# Gateway Authentication Dependency (TKAI-002 / OWASP API2:2023 / CWE-306)
+# Gateway Authentication Dependency (AUD-002 / OWASP API2:2023 / CWE-306)
+# Fail-closed by default unless ALLOW_INSECURE_DEV_AUTH=true AND ENVIRONMENT=local
 # ------------------------------------------------------------------------------
 security_bearer = HTTPBearer(auto_error=False)
 
@@ -57,10 +66,10 @@ def verify_gateway_auth(
     x_cat_internal_token: Optional[str] = Header(default=None, alias="X-CAT-Internal-Token"),
 ) -> str:
     """
-    Verifica la identidad del cliente que consume el Gateway de IA.
-    Acepta token vía Authorization: Bearer <token> o cabecera X-CAT-Internal-Token.
-    En entorno productivo (ENVIRONMENT=production) o si AI_ENGINE_INTERNAL_TOKEN
-    está configurado, la autenticación es obligatoria y estricta.
+    Verifies client identity consuming the AI Gateway using constant-time comparison.
+    Accepts Authorization: Bearer <token> or X-CAT-Internal-Token.
+    Fail-closed by default: missing AI_ENGINE_INTERNAL_TOKEN raises HTTP 503 unless
+    BOTH ALLOW_INSECURE_DEV_AUTH=true AND ENVIRONMENT=local are explicitly configured.
     """
     token = None
     if credentials and credentials.credentials:
@@ -68,25 +77,37 @@ def verify_gateway_auth(
     elif x_cat_internal_token:
         token = x_cat_internal_token
 
-    expected_token = os.getenv("AI_ENGINE_INTERNAL_TOKEN", "").strip() or os.getenv("AUTH_TOKEN_SECRET", "").strip()
-    environment = os.getenv("ENVIRONMENT", "development").lower().strip()
+    expected_token = (
+        os.getenv("AI_ENGINE_INTERNAL_TOKEN", "").strip()
+        or os.getenv("AUTH_TOKEN_SECRET", "").strip()
+    )
+    environment = os.getenv("ENVIRONMENT", "production").lower().strip()
+    allow_insecure_dev = os.getenv("ALLOW_INSECURE_DEV_AUTH", "false").lower().strip() == "true"
 
-    if environment == "production" or expected_token:
-        if not expected_token:
-            logger.error("AI_ENGINE_INTERNAL_TOKEN no está configurado en entorno de producción.")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Error de configuración interna de seguridad del gateway",
-            )
-        if not token or not hmac.compare_digest(token.strip(), expected_token):
-            logger.warning("Intento de acceso no autorizado al Gateway de IA: token inválido o ausente.")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Acceso no autorizado al Gateway de IA: se requiere token interno válido.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+    if not expected_token:
+        if allow_insecure_dev and environment == "local":
+            logger.warning("Autenticación de gateway deshabilitada explícitamente en entorno local.")
+            return "dev-unauthenticated"
+        trace_id = uuid.uuid4().hex[:12]
+        logger.error(
+            "AI_ENGINE_INTERNAL_TOKEN no configurado [trace_id=%s] (ENVIRONMENT=%s). Acceso denegado (fail-closed).",
+            trace_id,
+            environment,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Autenticación interna del gateway no configurada (trace_id: {trace_id}).",
+        )
 
-    return token or "dev-unauthenticated"
+    if not token or not hmac.compare_digest(token.strip(), expected_token):
+        logger.warning("Intento de acceso no autorizado al Gateway de IA: token inválido o ausente.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Acceso no autorizado al Gateway de IA: se requiere token interno válido.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return token.strip()
 
 
 # ------------------------------------------------------------------------------
@@ -154,20 +175,20 @@ class PipelineResponse(BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# Exception Handlers (LLM10 / API Resilience against malformed inputs)
+# Exception Handlers (LLM10 / AUD-009 sanitized responses with trace_id)
 # ------------------------------------------------------------------------------
 @app.exception_handler(ResponseValidationError)
 async def response_validation_exception_handler(request, exc: ResponseValidationError):
     """
     Catches response validation errors and transforms unhandled HTTP 500 into controlled HTTP 422.
     """
-    logger.error(f"Response validation error intercepted: {exc}")
+    trace_id = uuid.uuid4().hex[:12]
+    logger.error("Response validation error intercepted [trace_id=%s]: %s", trace_id, exc)
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={
             "status": "error",
-            "detail": "Error de validación en la estructura de salida clínica",
-            "errors": exc.errors(),
+            "detail": f"Error de validación en la estructura de salida clínica (trace_id: {trace_id}).",
         },
     )
 
@@ -177,13 +198,13 @@ async def pydantic_validation_exception_handler(request, exc: ValidationError):
     """
     Catches general Pydantic validation errors and returns controlled HTTP 422.
     """
-    logger.error(f"Pydantic validation error intercepted: {exc}")
+    trace_id = uuid.uuid4().hex[:12]
+    logger.error("Pydantic validation error intercepted [trace_id=%s]: %s", trace_id, exc)
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={
             "status": "error",
-            "detail": "Error de validación de esquema clínico",
-            "errors": exc.errors(),
+            "detail": f"Error de validación de esquema clínico (trace_id: {trace_id}).",
         },
     )
 
@@ -220,9 +241,9 @@ async def procesar_audio(
     _auth: str = Depends(verify_gateway_auth),
 ):
     """
-    Receives audio (.wav or .webm), transcribes via Whisper, anonymizes, retrieves RAG context,
-    and infers clinical structure via Ollama with OWASP LLM 2025 protections.
-    Requiere autenticación de gateway mediante token interno (TKAI-002).
+    Receives audio (.wav or .webm), enforces bounded streaming upload limits (AUD-006),
+    transcribes via Whisper, anonymizes, retrieves RAG context, and infers clinical structure
+    via Ollama with OWASP LLM 2025 protections.
     """
     allowed_exts = {".wav", ".webm", ".mp3", ".ogg", ".m4a"}
     filename = file.filename or "audio.webm"
@@ -231,15 +252,24 @@ async def procesar_audio(
     if ext not in allowed_exts:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Extensión no permitida ({ext}). Se requiere archivo .wav o .webm.",
+            detail="Extensión de audio no permitida. Formatos aceptados: .wav, .webm, .mp3, .ogg, .m4a.",
         )
 
-    audio_bytes = await file.read()
-    if len(audio_bytes) > 50 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="El audio excede el límite de 50 MB.",
-        )
+    # Streaming chunked read with immediate HTTP 413 cutoff (AUD-006)
+    buffer = bytearray()
+    total_bytes = 0
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_AUDIO_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="El archivo de audio excede el límite máximo permitido de 50 MB.",
+            )
+        buffer.extend(chunk)
+    audio_bytes = bytes(buffer)
 
     context = {}
     if paciente_nombre:
@@ -258,17 +288,20 @@ async def procesar_audio(
         )
         return resultado
     except (ValidationError, RequestValidationError) as ve:
+        trace_id = uuid.uuid4().hex[:12]
+        logger.warning("Error de validación en /api/v1/process-audio [trace_id=%s]: %s", trace_id, ve)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Error de validación en los datos de entrada o salida: {str(ve)}",
+            detail=f"Error de validación en los datos de entrada o salida (trace_id: {trace_id}).",
         )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error en el pipeline de procesamiento de audio: {e}", exc_info=True)
+        trace_id = uuid.uuid4().hex[:12]
+        logger.error("Error interno en pipeline de audio [trace_id=%s]: %s", trace_id, e, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error en el pipeline de procesamiento de audio: {str(e)}",
+            detail=f"Error interno procesando el audio (trace_id: {trace_id}).",
         )
 
 
@@ -280,7 +313,6 @@ async def procesar_texto(
     """
     Receives clinical text, applies perimeter anonymization, retrieves RAG protocols,
     and structures clinical sections with prompt injection and output handling mitigations.
-    Requiere autenticación de gateway mediante token interno (TKAI-002).
     """
     context = {}
     if input_data.paciente_nombre:
@@ -298,15 +330,18 @@ async def procesar_texto(
         )
         return resultado
     except (ValidationError, RequestValidationError) as ve:
+        trace_id = uuid.uuid4().hex[:12]
+        logger.warning("Error de validación en /api/v1/process-text [trace_id=%s]: %s", trace_id, ve)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Error de validación en los datos de entrada o salida: {str(ve)}",
+            detail=f"Error de validación en los datos de entrada o salida (trace_id: {trace_id}).",
         )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error en el pipeline de procesamiento de texto: {e}", exc_info=True)
+        trace_id = uuid.uuid4().hex[:12]
+        logger.error("Error interno en pipeline de texto [trace_id=%s]: %s", trace_id, e, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error en el pipeline de procesamiento de texto: {str(e)}",
+            detail=f"Error interno procesando el texto clínico (trace_id: {trace_id}).",
         )

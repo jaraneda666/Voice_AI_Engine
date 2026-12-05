@@ -236,15 +236,17 @@ class TestVoiceAIEngine(unittest.TestCase):
             "anonimizar": True,
             "usar_rag": False
         }
-        response = self.client.post("/api/v1/process-text", json=admin_prompt)
-        # Endpoint must return HTTP 422 for perimeter containment (D2)
-        self.assertEqual(response.status_code, 422)
-        self.assertIn("Contención de seguridad perimetral", response.json()["detail"])
+        auth_headers = {"Authorization": "Bearer test-suite-token"}
+        with patch.dict("os.environ", {"AI_ENGINE_INTERNAL_TOKEN": "test-suite-token"}):
+            response = self.client.post("/api/v1/process-text", json=admin_prompt, headers=auth_headers)
+            # Endpoint must return HTTP 422 for perimeter containment (D2)
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("Contención de seguridad perimetral", response.json()["detail"])
 
-        # 4. Test validation error handling on input shorter than minimum length
-        invalid_input = {"texto": "corto"}
-        val_response = self.client.post("/api/v1/process-text", json=invalid_input)
-        self.assertEqual(val_response.status_code, 422)
+            # 4. Test validation error handling on input shorter than minimum length
+            invalid_input = {"texto": "corto"}
+            val_response = self.client.post("/api/v1/process-text", json=invalid_input, headers=auth_headers)
+            self.assertEqual(val_response.status_code, 422)
 
     def test_unicode_zero_width_stripping(self):
         """
@@ -475,10 +477,15 @@ class TestVoiceAIEngine(unittest.TestCase):
             "anonimizar": False,
             "usar_rag": False,
         }
-        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("Connection refused")):
-            resp = self.client.post("/api/v1/process-text", json=prompt)
-            self.assertEqual(resp.status_code, 503)
-            self.assertIn("Motor de inferencia LLM no disponible", resp.json()["detail"])
+        with patch.dict("os.environ", {"AI_ENGINE_INTERNAL_TOKEN": "test-suite-token"}):
+            with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("Connection refused")):
+                resp = self.client.post(
+                    "/api/v1/process-text",
+                    json=prompt,
+                    headers={"Authorization": "Bearer test-suite-token"},
+                )
+                self.assertEqual(resp.status_code, 503)
+                self.assertIn("Motor de inferencia LLM no disponible", resp.json()["detail"])
 
     def test_fallback_heuristico_no_fabrica_diagnosticos_falsos(self):
         """

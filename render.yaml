@@ -13,7 +13,7 @@ services:
   - type: web
     name: voice-ai-gateway
     runtime: docker
-    dockerContext: ./gateway-service
+    dockerContext: .
     dockerfilePath: ./gateway-service/Dockerfile
     plan: standard
     region: oregon
@@ -22,6 +22,14 @@ services:
     envVars:
       - key: PORT
         value: "8080"
+      - key: ENVIRONMENT
+        value: production
+      - key: AI_ENGINE_INTERNAL_TOKEN
+        sync: false
+      - key: STRICT_PII_BLOCK
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        sync: false
       - key: HARDWARE_PROFILE
         value: cpu
       - key: WHISPER_URL
@@ -107,10 +115,15 @@ services:
       mountPath: /app/data
       sizeGB: 10
     envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: AI_ENGINE_INTERNAL_TOKEN
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
       - key: RAG_DATA_DIR
         value: /app/data
       - key: OLLAMA_URL
         value: http://voice-ollama-service:11434
       - key: EMBED_MODEL
         value: llama3.2:3b
-

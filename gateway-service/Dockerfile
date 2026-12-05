@@ -22,7 +22,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
 
-COPY requirements.txt .
+COPY gateway-service/requirements.txt .
 RUN pip install --no-cache-dir --retries 5 --timeout 60 \
     --index-url https://pypi.org/simple \
     -r requirements.txt

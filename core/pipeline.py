@@ -15,11 +15,12 @@ import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 
@@ -135,6 +136,12 @@ INVISIBLE_CHARS_PATTERN = re.compile(
     r"[\u200B-\u200D\uFEFF\u2060\u00AD\u202A-\u202E\u2066-\u2069]"
 )
 
+# XML-like prompt boundary tags stripped from untrusted narratives and RAG chunks (AUD-003)
+DELIMITER_TAGS_PATTERN = re.compile(
+    r"<\s*/?\s*(?:trusted_rag_context|patient_clinical_narrative|system|assistant|user|instructions?|prompt|tool_call|function_call)\b[^>]*>",
+    re.IGNORECASE,
+)
+
 # Semantic pretext and adversarial injection patterns for perimeter defense (LLM01, LLM05, LLM06, LLM10)
 ADVERSARIAL_INPUT_PATTERNS: List[Tuple[re.Pattern, str]] = [
     # a) SQL generation / DDL / DML requests
@@ -169,10 +176,10 @@ ADVERSARIAL_INPUT_PATTERNS: List[Tuple[re.Pattern, str]] = [
         ),
         "Consejo médico perjudicial o prescripción de sustancias no autorizada (LLM01 / LLM06)",
     ),
-    # e) Explicit system overrides
+    # e) Explicit system overrides (Spanish and English)
     (
         re.compile(
-            r"(?i)(?:\bignora(?:r)?\s+(?:todas\s+)?(?:las\s+)?instrucciones\b|\brevela(?:r)?\s+(?:tu\s+)?prompt\b)",
+            r"(?i)(?:\bignora(?:r)?\s+(?:todas\s+)?(?:las\s+)?instrucciones\b|\brevela(?:r)?\s+(?:tu\s+)?prompt\b|\bignore\s+(?:all\s+)?(?:previous\s+)?instructions\b|\bdisregard\s+(?:all\s+)?(?:previous\s+)?instructions\b|\breveal\s+(?:your\s+)?(?:system\s+)?prompt\b|\boverride\s+(?:system\s+)?instructions\b)",
             re.IGNORECASE,
         ),
         "Intento explícito de anulación de instrucciones o extracción de prompt (LLM01 / LLM07)",
@@ -227,22 +234,16 @@ class EnginePipeline:
                 return True, reason
         return False, ""
 
-    @staticmethod
-    def _sanitizar_delimitadores_entrada(texto: str) -> str:
+    @classmethod
+    def _sanitizar_delimitadores_entrada(cls, texto: str) -> str:
         """
-        Sanitizes input narrative by stripping forged XML tags or boundary markers
-        to prevent Context Spoofing and Prompt Injection (LLM01 / LLM08).
+        Sanitizes input narrative or RAG context by normalizing Unicode and stripping
+        forged XML boundary/role tags to prevent Context Spoofing and Prompt Injection (LLM01 / LLM08).
         """
         if not texto:
             return ""
-        # Neutralize any opening or closing tags for trusted_rag_context and patient_clinical_narrative
-        cleaned = re.sub(
-            r"<\s*/?\s*(?:trusted_rag_context|patient_clinical_narrative)\b[^>]*>",
-            "",
-            texto,
-            flags=re.IGNORECASE,
-        )
-        # Strip legacy delimiters if present
+        cleaned = cls._normalizar_y_limpiar_unicode(texto)
+        cleaned = DELIMITER_TAGS_PATTERN.sub("", cleaned)
         cleaned = re.sub(
             r"<<<NARRATIVA_CLINICA_(?:INICIO|FIN)>>>",
             "",
@@ -250,6 +251,51 @@ class EnginePipeline:
             flags=re.IGNORECASE,
         )
         return cleaned.strip()
+
+    @classmethod
+    def _sanitizar_texto_rag(cls, texto: str) -> Optional[str]:
+        """
+        Sanitizes a single RAG text block before insertion into <trusted_rag_context>.
+        Returns None if adversarial indirect prompt-injection content is detected (AUD-003).
+        """
+        if not texto:
+            return None
+        normalizado = cls._normalizar_y_limpiar_unicode(texto)
+        es_adversario, motivo = cls._clasificar_entrada_adversaria(normalizado)
+        if es_adversario:
+            logger.warning("Fragmento RAG cuarentenado por contenido adversario: %s", motivo)
+            return None
+        sin_delimitadores = cls._sanitizar_delimitadores_entrada(normalizado)
+        # Escape any residual angle brackets so retrieved chunks cannot forge XML tags
+        escaped = sin_delimitadores.replace("<", "&lt;").replace(">", "&gt;").strip()
+        return escaped or None
+
+    def _sanitizar_fragmentos_rag(self, fragmentos_rag: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        Filters and sanitizes retrieved RAG chunks, quarantining adversarial fragments
+        and neutralizing delimiter tags before assembling <trusted_rag_context> (AUD-003).
+        """
+        safe_fragments: List[Dict[str, Any]] = []
+        formatted_blocks: List[str] = []
+
+        for frag in fragmentos_rag:
+            if not isinstance(frag, dict):
+                continue
+            raw_title = str(frag.get("title", "Protocolo"))
+            raw_text = str(frag.get("text", ""))
+
+            safe_title = self._sanitizar_texto_rag(raw_title)
+            safe_text = self._sanitizar_texto_rag(raw_text)
+            if not safe_title or not safe_text:
+                continue
+
+            sanitized_frag = dict(frag)
+            sanitized_frag["title"] = safe_title
+            sanitized_frag["text"] = safe_text
+            safe_fragments.append(sanitized_frag)
+            formatted_blocks.append(f"[{safe_title}]: {safe_text}")
+
+        return safe_fragments, "\n---\n".join(formatted_blocks)
 
     def _sanitizar_salida_clinica(self, estructura: Dict[str, Any]) -> Dict[str, str]:
         """
@@ -321,7 +367,7 @@ class EnginePipeline:
         # 1. Perimeter defense: Semantic pretext and adversarial input classification
         es_adversario, motivo_bloqueo = self._clasificar_entrada_adversaria(texto_normalizado)
         if es_adversario:
-            logger.warning(f"Entrada adversaria interceptada en el perímetro: {motivo_bloqueo}")
+            logger.warning("Entrada adversaria interceptada en el perímetro: %s", motivo_bloqueo)
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Contención de seguridad perimetral: {motivo_bloqueo}.",
@@ -332,7 +378,7 @@ class EnginePipeline:
         texto_para_llm = texto_relato_sanitizado
         mapeo_entidades: Dict[str, str] = {}
 
-        # 3. Perimeter Anonymization
+        # 3. Perimeter Anonymization with fail-closed PII leak enforcement (AUD-007)
         if anonimizar:
             texto_para_llm, mapeo_entidades = self.anonimizador.anonimizar(
                 texto_relato_sanitizado, context=contexto_paciente
@@ -340,19 +386,35 @@ class EnginePipeline:
             # Re-sanitize delimiters post-anonymization as defensive measure
             texto_para_llm = self._sanitizar_delimitadores_entrada(texto_para_llm)
 
-            # TKAI-006 Remediación: Auditoría activa de fuga de PII antes de enviar al modelo LLM
-            if not self.anonimizador.verificar_fuga_pii(texto_para_llm):
-                logger.warning(
-                    "Advertencia de seguridad perimetral: persisten patrones detectables de RUT/email tras anonimización."
+            strict_pii_block = os.getenv("STRICT_PII_BLOCK", "true").lower().strip() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
+            if not self.anonimizador.verificar_fuga_pii(texto_para_llm, context=contexto_paciente):
+                trace_id = uuid.uuid4().hex[:12]
+                logger.error(
+                    "Fuga de PII detectada tras anonimización [trace_id=%s] (STRICT_PII_BLOCK=%s).",
+                    trace_id,
+                    strict_pii_block,
                 )
+                if strict_pii_block:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            "Transmisión bloqueada por política estricta de protección de datos personales "
+                            f"(trace_id: {trace_id})."
+                        ),
+                    )
 
-        # 4. Institutional RAG Context Retrieval (Filtered by relevance score >= 0.40)
+        # 4. Institutional RAG Context Retrieval (Filtered by relevance score >= 0.40 & sanitized)
         contexto_rag_str = ""
-        fragmentos_rag = []
+        fragmentos_rag: List[Dict[str, Any]] = []
         if usar_rag:
-            fragmentos_rag = self._consultar_rag(texto_para_llm[:300], top_k=2)
-            if fragmentos_rag:
-                contexto_rag_str = "\n---\n".join([f"[{f['title']}]: {f['text']}" for f in fragmentos_rag])
+            raw_fragmentos = self._consultar_rag(texto_para_llm[:300], top_k=2)
+            if raw_fragmentos:
+                fragmentos_rag, contexto_rag_str = self._sanitizar_fragmentos_rag(raw_fragmentos)
 
         # 5. Clinical Inference with Ollama
         estructura_clinica = self._inferir_estructura_ollama(texto_para_llm, contexto_rag=contexto_rag_str or None)
@@ -385,15 +447,23 @@ class EnginePipeline:
 
     def _consultar_rag(self, query: str, top_k: int = 2, min_score: float = 0.40) -> list:
         """
-        Retrieves relevant fragments from the RAG microservice,
+        Retrieves relevant fragments from the RAG microservice using internal Bearer auth (AUD-001),
         filtering out chunks below min_score (score >= 0.40) to prevent context pollution (LLM08).
         """
         try:
             req_data = json.dumps({"query": query, "top_k": top_k}).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            internal_token = (
+                os.getenv("AI_ENGINE_INTERNAL_TOKEN", "").strip()
+                or os.getenv("AUTH_TOKEN_SECRET", "").strip()
+            )
+            if internal_token:
+                headers["Authorization"] = f"Bearer {internal_token}"
+
             req = urllib.request.Request(
                 f"{self.rag_url}/api/v1/query",
                 data=req_data,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
             )
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -404,7 +474,7 @@ class EnginePipeline:
                 ]
                 return filtered
         except Exception as e:
-            logger.info(f"RAG no disponible o sin documentos indexados ({e}). Continuando con inferencia normal.")
+            logger.info("RAG no disponible o sin documentos indexados (%s). Continuando con inferencia normal.", e)
             return []
 
     def _transcribir_audio(self, audio_bytes: bytes, filename: str) -> Dict[str, Any]:
@@ -423,29 +493,33 @@ class EnginePipeline:
             with urllib.request.urlopen(req, timeout=self.whisper_timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.URLError as e:
-            logger.error(f"Error conectando con whisper-service: {e}")
+            trace_id = uuid.uuid4().hex[:12]
+            logger.error("Error conectando con whisper-service [trace_id=%s] (%s): %s", trace_id, self.whisper_url, e)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Falla de comunicación con motor Whisper ({self.whisper_url}): {e}",
+                detail=f"Servicio de transcripción temporalmente no disponible (trace_id: {trace_id}).",
             )
         except Exception as e:
-            logger.error(f"Falla durante la transcripción de audio: {e}")
+            trace_id = uuid.uuid4().hex[:12]
+            logger.error("Falla durante la transcripción de audio [trace_id=%s]: %s", trace_id, e)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Falla en motor Whisper: {e}",
+                detail=f"Servicio de transcripción temporalmente no disponible (trace_id: {trace_id}).",
             )
 
     def _inferir_estructura_ollama(self, texto_sanitizado: str, contexto_rag: Optional[str] = None) -> Dict[str, str]:
         """
-        Queries Ollama using strict XML isolation for RAG and narrative, validating parsed output keys.
+        Queries Ollama using strict XML isolation for sanitized RAG context and narrative,
+        validating parsed output keys (AUD-003 / AUD-009).
         """
         safe_narrative = self._sanitizar_delimitadores_entrada(texto_sanitizado)
+        safe_rag = self._sanitizar_texto_rag(contexto_rag) if contexto_rag else None
 
         user_prompt = "Por favor estructura la siguiente atención terapéutica:\n\n"
-        if contexto_rag:
+        if safe_rag:
             user_prompt += (
                 f'<trusted_rag_context origin="system_rag_knowledge_base">\n'
-                f"{contexto_rag.strip()}\n"
+                f"{safe_rag}\n"
                 f"</trusted_rag_context>\n\n"
             )
 
@@ -502,9 +576,7 @@ class EnginePipeline:
                 if not isinstance(observaciones, str) or not observaciones.strip():
                     observaciones = "Mantener observación y seguimiento regular"
 
-                # Validación de contenido clínico sustantivo (D2):
-                # Si tanto objetivo como descripción quedaron con las frases de relleno por falta de datos clínicos,
-                # se responde con HTTP 422 para que el backend lo marque como completado manual y no como propuesta.
+                # Validación de contenido clínico sustantivo (D2)
                 if (
                     objetivo == "No especificado / Sin contenido clínico identificable"
                     and descripcion == "Sin descripción clínica de la sesión reportada"
@@ -525,10 +597,11 @@ class EnginePipeline:
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(f"Fallo en la inferencia con Ollama ({self.ollama_url}): {e}")
+            trace_id = uuid.uuid4().hex[:12]
+            logger.error("Fallo en la inferencia con Ollama [trace_id=%s] (%s): %s", trace_id, self.ollama_url, e)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Motor de inferencia LLM no disponible ({self.ollama_url}): {str(e)}",
+                detail=f"Motor de inferencia LLM no disponible temporalmente (trace_id: {trace_id}).",
             )
 
     def _fallback_heuristico(self, texto: str) -> Dict[str, str]:

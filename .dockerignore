@@ -13,7 +13,8 @@ __pycache__/
 .venv/
 venv/
 
-# Tests, logs & documentation
+# Tests, logs, backups & documentation
+backups/
 tests/
 .pytest_cache/
 **/.pytest_cache/

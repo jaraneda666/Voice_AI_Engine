@@ -3,9 +3,41 @@
 # Voice AI Engine - Private & Autonomous Clinical Speech & Medical NLP Subsystem
 # Propósito: Permite levantar todo el stack de IA en entornos sin GPU NVIDIA (macOS, Linux o Windows)
 # Uso: docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
+# Nota: Hereda digests SHA-256, hardening de nginx-proxy y aislamiento de portainer desde docker-compose.yml
 # ==============================================================================
 
 services:
+  nginx-proxy:
+    image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /var/cache/nginx:size=64M,mode=1777
+      - /var/run:size=16M,mode=1777
+      - /tmp:size=64M,mode=1777
+    ports:
+      - "${VOICE_NGINX_BIND:-127.0.0.1}:${VOICE_NGINX_PORT:-8443}:8443"
+
+  ai-gateway:
+    build:
+      context: .
+      dockerfile: gateway-service/Dockerfile
+    environment:
+      - AI_ENGINE_INTERNAL_TOKEN=${AI_ENGINE_INTERNAL_TOKEN}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://localhost:8443}
+      - STRICT_PII_BLOCK=${STRICT_PII_BLOCK:-true}
+
+  rag-service:
+    environment:
+      - AI_ENGINE_INTERNAL_TOKEN=${AI_ENGINE_INTERNAL_TOKEN}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://localhost:8443}
+
   whisper-service:
     environment:
       - WHISPER_DEVICE=cpu
@@ -29,3 +61,15 @@ services:
         reservations:
           memory: 2G
           devices: []
+
+  # CIS Docker Benchmark 5.31 Caveat: Portainer remains opt-in ("admin" profile) and isolated on admin-net.
+  portainer:
+    profiles:
+      - admin
+    image: portainer/portainer-ce:2.21.5-alpine@sha256:c719bd39bb0cba5df19c50ed5dbaec8c860589bcdfc414e533a591d9a29281b0
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - admin-net

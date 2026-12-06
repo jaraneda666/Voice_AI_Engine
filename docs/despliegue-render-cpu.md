@@ -39,12 +39,12 @@ Dispones de dos alternativas para poner en marcha el subsistema en Render:
 
 ### Método A: Despliegue Automático mediante Render Blueprint (`render.yaml`)
 
-El archivo [render.yaml](file:///c:/Users/Juan%20Carlos/Documents/Antigravity%20projects/TalitaKum_AI_Engine/render.yaml) define la infraestructura completa como código (IaC) para Render:
+El archivo [render.yaml](../render.yaml) define la infraestructura completa como código (IaC) para Render:
 
 1. Ingresa a tu panel en [dashboard.render.com](https://dashboard.render.com/).
 2. Haz clic en **New +** y selecciona **Blueprint**.
 3. Conecta el repositorio de GitHub de este proyecto (`Voice_AI_Engine`).
-4. Render leerá automáticamente [render.yaml](file:///c:/Users/Juan%20Carlos/Documents/Antigravity%20projects/TalitaKum_AI_Engine/render.yaml) y provisionará cuatro microservicios:
+4. Render leerá automáticamente [render.yaml](../render.yaml) y provisionará cuatro microservicios:
    - `voice-ai-gateway`: Web Service público expuesto por HTTPS (puerto `8080`), con healthcheck en `/health`.
    - `voice-ollama-service`: Private Service con disco persistente de 20 GB montado en `/home/ollama/.ollama`.
    - `voice-whisper-service`: Private Service con disco persistente de 10 GB montado en `/models`.
@@ -106,7 +106,7 @@ Puedes automatizar el despliegue con argumentos de línea de comandos:
 
 ## 4. Archivo de Requerimientos (`requirements-render.txt`)
 
-Para instalaciones locales sin Docker, pruebas automatizadas o entornos Python en Render, se dispone de [requirements-render.txt](file:///c:/Users/Juan%20Carlos/Documents/Antigravity%20projects/TalitaKum_AI_Engine/requirements-render.txt) con dependencias fijadas:
+Para instalaciones locales sin Docker, pruebas automatizadas o entornos Python en Render, se dispone de [requirements-render.txt](../requirements-render.txt) con dependencias fijadas:
 
 ```text
 fastapi>=0.110.0,<0.116.0

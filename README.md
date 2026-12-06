@@ -110,8 +110,8 @@ El sistema opera mediante seis microservicios aislados en la red privada interna
 
 ### 1. Clonar el Repositorio
 ```bash
-git clone https://github.com/jaraneda666/Voice_AI_Engine.git
-cd Voice_AI_Engine
+git clone https://github.com/Talita-Kum/talita-kum-ai-engine.git
+cd talita-kum-ai-engine
 ```
 
 ### 2. Generación Local de Certificados TLS (Mitigación TKAI-001)

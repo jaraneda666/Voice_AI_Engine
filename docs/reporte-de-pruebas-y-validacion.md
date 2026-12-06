@@ -11,7 +11,7 @@
 
 Este documento certifica las pruebas de compilación, detección automática de hardware, despliegue en contenedores, evaluación de registros (logs) y validación funcional de endpoints realizadas sobre el subsistema **Voice AI Engine**.
 
-Tras solucionar el bloqueo inicial de compilación por directivas de seguridad en Docker Buildx (`network: host`) y la inconsistencia de nombres de proyecto entre directorios, el sistema fue probado utilizando el iniciador inteligente [start.ps1](file:///c:/Users/jaraneda/Downloads/antigravity_portable/workspace/TalitaKum_AI_Engine/start.ps1). Todos los contenedores alcanzaron el estado `healthy` y respondieron satisfactoriamente a las pruebas de inferencia y healthcheck.
+Tras solucionar el bloqueo inicial de compilación por directivas de seguridad en Docker Buildx (`network: host`) y la inconsistencia de nombres de proyecto entre directorios, el sistema fue probado utilizando el iniciador inteligente [start.ps1](../start.ps1). Todos los contenedores alcanzaron el estado `healthy` y respondieron satisfactoriamente a las pruebas de inferencia y healthcheck.
 
 ---
 

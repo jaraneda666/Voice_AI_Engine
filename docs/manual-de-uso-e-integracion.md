@@ -144,7 +144,7 @@ TMPFS_TMP_SIZE=1G
 NVIDIA_VISIBLE_DEVICES=all
 
 # Autenticación Interna de Gateway (TKAI-002 / Requerimiento D1)
-AI_ENGINE_INTERNAL_TOKEN=tkai_sec_token_8f3d9b4c1a7e2b6d5f0e3a9c8b7d6e5f4a3b2c1d0e
+AI_ENGINE_INTERNAL_TOKEN=CHANGE_ME_GENERATE_WITH_OPENSSL_RAND_HEX_32
 ENVIRONMENT=development
 
 # Tiempos de Espera para Inferencia en CPU (Requerimiento D3, en segundos)
